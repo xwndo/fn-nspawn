@@ -37,12 +37,48 @@ func (m *Manager) StartRestoreTask(machine string) (*TaskRecord, error) {
 		cfg := info.Config
 
 		// Reconcile from container.json if standard layout
-		if cfg.Layout == LayoutStandard && cfg.ConfigFile != "" {
-			if spec, sErr := ReadContainerSpec(cfg.ConfigFile); sErr == nil {
-				logFn("0. 读取声明式配置文件: " + cfg.ConfigFile)
-				reconciled := SpecToConfig(*spec, cfg.ContainerDir, filepath.Join("/etc/systemd/system", cfg.ServiceName))
-				cfg = *reconciled
+		if cfg.Layout == LayoutStandard && cfg.ConfigFile != "" && fileExists(cfg.ConfigFile) {
+			spec, sErr := ReadContainerSpec(cfg.ConfigFile)
+			if sErr != nil {
+				taskErr = fmt.Errorf("校验声明式配置文件失败: %w", sErr)
+				return
 			}
+			logFn("0. 读取声明式配置文件: " + cfg.ConfigFile)
+			reconciled := SpecToConfig(*spec, cfg.ContainerDir, filepath.Join("/etc/systemd/system", cfg.ServiceName))
+			cfg = *reconciled
+		}
+
+		for _, vErr := range []error{
+			validateMachineName(cfg.Machine),
+			validateManagedServiceName(cfg.ServiceName),
+			validatePhysicalNIC(cfg.PhysicalNIC),
+			validateVethName(cfg.Veth),
+			validateTmpSize(cfg.TmpSize),
+			validateMemoryMax(cfg.MemoryMax),
+			validateCPUQuota(cfg.CPUQuota),
+			validateTasksMax(cfg.TasksMax),
+			validateBindMountSyntax(cfg.BindMounts),
+		} {
+			if vErr != nil {
+				taskErr = fmt.Errorf("容器配置校验失败: %w", vErr)
+				return
+			}
+		}
+		if _, err := validateSafeContainerPath("rootfs", cfg.Rootfs); err != nil {
+			taskErr = err
+			return
+		}
+		if _, err := validateSafeContainerPath("配置目录", cfg.ConfDir); err != nil {
+			taskErr = err
+			return
+		}
+		if _, err := validateSafeContainerPath("systemd 单元文件", cfg.ServicePath); err != nil {
+			taskErr = err
+			return
+		}
+		if err := rejectSymlinkPath(cfg.Rootfs); err != nil {
+			taskErr = err
+			return
 		}
 
 		logFn("1. 检查 rootfs 是否存在: " + cfg.Rootfs)
@@ -50,7 +86,7 @@ func (m *Manager) StartRestoreTask(machine string) (*TaskRecord, error) {
 			taskErr = fmt.Errorf("rootfs 不存在或不是目录: %s", cfg.Rootfs)
 			return
 		}
-		if err := exec.Command("btrfs", "subvolume", "show", cfg.Rootfs).Run(); err != nil {
+		if err := execRunTimeout(defaultProbeTimeout, "btrfs", "subvolume", "show", cfg.Rootfs); err != nil {
 			logFn("[WARN] rootfs 不是 Btrfs 子卷（仍可正常启动，但无法使用 Btrfs 快照功能）")
 		} else {
 			logFn("[OK] rootfs 是有效的 Btrfs 子卷")
@@ -68,7 +104,7 @@ func (m *Manager) StartRestoreTask(machine string) (*TaskRecord, error) {
 			taskErr = fmt.Errorf("找不到 ovs-vsctl，请先在 fnOS 启用 OVS")
 			return
 		}
-		brOut, err := exec.Command("ovs-vsctl", "port-to-br", cfg.PhysicalNIC).Output()
+		brOut, err := execOutputTimeout(defaultProbeTimeout, "ovs-vsctl", "--", "port-to-br", cfg.PhysicalNIC)
 		ovsBridge := strings.TrimSpace(string(brOut))
 		if err != nil || ovsBridge == "" {
 			taskErr = fmt.Errorf("网卡 %s 当前未加入任何 OVS Bridge", cfg.PhysicalNIC)
@@ -78,8 +114,10 @@ func (m *Manager) StartRestoreTask(machine string) (*TaskRecord, error) {
 
 		// Clean legacy independent network service if present
 		oldNetSvc := fmt.Sprintf("nspawn-%s-network.service", cfg.Machine)
-		_ = exec.Command("systemctl", "disable", "--now", oldNetSvc).Run()
-		_ = os.Remove(filepath.Join("/etc/systemd/system", oldNetSvc))
+		if validateManagedServiceName(oldNetSvc) == nil {
+			_ = exec.Command("systemctl", "disable", "--now", oldNetSvc).Run()
+			_ = os.Remove(filepath.Join("/etc/systemd/system", oldNetSvc))
+		}
 
 		// Reconcile scripts & systemd unit
 		netUp := filepath.Join(cfg.ConfDir, "network-up.sh")
@@ -87,23 +125,32 @@ func (m *Manager) StartRestoreTask(machine string) (*TaskRecord, error) {
 		restoreSh := filepath.Join(cfg.ConfDir, "restore.sh")
 
 		if cfg.HasConfigFile || !fileExists(netUp) {
-			_ = os.WriteFile(netUp, []byte(RenderNetworkUpScript(cfg.PhysicalNIC, cfg.Veth)), 0700)
-		} else {
+			if err := writeFileNoSymlink(netUp, []byte(RenderNetworkUpScript(cfg.PhysicalNIC, cfg.Veth)), 0700); err != nil {
+				taskErr = err
+				return
+			}
+		} else if rejectSymlinkPath(netUp) == nil {
 			_ = os.Chmod(netUp, 0700)
 		}
 		if cfg.HasConfigFile || !fileExists(netDown) {
-			_ = os.WriteFile(netDown, []byte(RenderNetworkDownScript(cfg.Veth)), 0700)
-		} else {
+			if err := writeFileNoSymlink(netDown, []byte(RenderNetworkDownScript(cfg.Veth)), 0700); err != nil {
+				taskErr = err
+				return
+			}
+		} else if rejectSymlinkPath(netDown) == nil {
 			_ = os.Chmod(netDown, 0700)
 		}
 		if cfg.HasConfigFile || !fileExists(restoreSh) {
-			_ = os.WriteFile(restoreSh, []byte(RenderRestoreScript(cfg.Machine, cfg.PhysicalNIC, cfg.Rootfs, cfg.ConfDir, cfg.ServiceName, cfg.Autostart)), 0700)
-		} else {
+			if err := writeFileNoSymlink(restoreSh, []byte(RenderRestoreScript(cfg.Machine, cfg.PhysicalNIC, cfg.Rootfs, cfg.ConfDir, cfg.ServiceName, cfg.Autostart)), 0700); err != nil {
+				taskErr = err
+				return
+			}
+		} else if rejectSymlinkPath(restoreSh) == nil {
 			_ = os.Chmod(restoreSh, 0700)
 		}
 		if cfg.HasConfigFile || !fileExists(cfg.ServicePath) {
 			logFn("根据 container.json 生成/同步 systemd unit: " + cfg.ServicePath)
-			if err := os.WriteFile(cfg.ServicePath, []byte(RenderServiceUnit(cfg)), 0644); err != nil {
+			if err := writeFileNoSymlink(cfg.ServicePath, []byte(RenderServiceUnit(cfg)), 0644); err != nil {
 				taskErr = fmt.Errorf("写入 service 文件失败: %v", err)
 				return
 			}
@@ -147,13 +194,23 @@ func (m *Manager) StartRestoreTask(machine string) (*TaskRecord, error) {
 }
 
 func resolveImportTarget(inputPath string) (resolvedPath string, configType string, containerDir string, err error) {
-	p := filepath.Clean(strings.TrimSpace(inputPath))
-	if p == "" || p == "." || !filepath.IsAbs(p) {
+	if hasControlChars(inputPath) {
+		return "", "", "", fmt.Errorf("导入路径包含非法控制字符")
+	}
+	trimmed := strings.TrimSpace(inputPath)
+	if trimmed == "" || !isAbsHostOrContainerPath(trimmed) {
 		return "", "", "", fmt.Errorf("请提供配置文件或容器目录的绝对路径")
 	}
-	st, statErr := os.Stat(p)
+	p := filepath.Clean(trimmed)
+	if isCriticalHostDir(p) {
+		return "", "", "", fmt.Errorf("拒绝直接导入受保护系统目录: %s", p)
+	}
+	st, statErr := os.Lstat(p)
 	if statErr != nil {
 		return "", "", "", fmt.Errorf("路径不存在: %s", p)
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return "", "", "", fmt.Errorf("拒绝从符号链接路径导入: %s", p)
 	}
 
 	if st.IsDir() {
@@ -234,13 +291,19 @@ func (m *Manager) PreviewImportFromConfig(configPath string) (*ImportPreviewResp
 		}
 		spec = ConfigToSpec(*cfg, nil)
 	}
+	if err := ValidateContainerSpec(&spec); err != nil {
+		return nil, err
+	}
 
+	if _, err := validateSafeContainerPath("容器 rootfs", rootfsPath); err != nil {
+		return nil, err
+	}
 	baseRoot := filepath.Dir(containerDir)
 	rootfsExists := false
 	rootfsIsBtrfs := false
 	if st, err := os.Stat(rootfsPath); err == nil && st.IsDir() {
 		rootfsExists = true
-		if exec.Command("btrfs", "subvolume", "show", rootfsPath).Run() == nil {
+		if execRunTimeout(defaultProbeTimeout, "btrfs", "subvolume", "show", rootfsPath) == nil {
 			rootfsIsBtrfs = true
 		}
 	}
@@ -281,10 +344,13 @@ func (m *Manager) StartImportTask(req ImportContainerRequest) (*TaskRecord, erro
 	if err := validatePhysicalNIC(spec.Network.PhysicalNIC); err != nil {
 		return nil, err
 	}
-	if err := exec.Command("ip", "link", "show", spec.Network.PhysicalNIC).Run(); err != nil {
+	if err := ValidateContainerSpec(&spec); err != nil {
+		return nil, err
+	}
+	if err := execRunTimeout(defaultProbeTimeout, "ip", "link", "show", "--", spec.Network.PhysicalNIC); err != nil {
 		return nil, fmt.Errorf("找不到物理网卡 %s（重装系统后网卡名如有变化，请在导入弹窗中重新选择）", spec.Network.PhysicalNIC)
 	}
-	brOut, err := exec.Command("ovs-vsctl", "port-to-br", spec.Network.PhysicalNIC).Output()
+	brOut, err := execOutputTimeout(defaultProbeTimeout, "ovs-vsctl", "--", "port-to-br", spec.Network.PhysicalNIC)
 	if err != nil || strings.TrimSpace(string(brOut)) == "" {
 		return nil, fmt.Errorf("物理网卡 %s 当前未加入任何 OVS Bridge，请先在 fnOS 网络设置启用 OVS", spec.Network.PhysicalNIC)
 	}
@@ -335,21 +401,21 @@ func (m *Manager) StartImportTask(req ImportContainerRequest) (*TaskRecord, erro
 			taskErr = fmt.Errorf("写入 container.json 失败: %v", err)
 			return
 		}
-		if err := os.WriteFile(filepath.Join(cfg.ConfDir, "network-up.sh"), []byte(RenderNetworkUpScript(cfg.PhysicalNIC, cfg.Veth)), 0700); err != nil {
+		if err := writeFileNoSymlink(filepath.Join(cfg.ConfDir, "network-up.sh"), []byte(RenderNetworkUpScript(cfg.PhysicalNIC, cfg.Veth)), 0700); err != nil {
 			taskErr = err
 			return
 		}
-		if err := os.WriteFile(filepath.Join(cfg.ConfDir, "network-down.sh"), []byte(RenderNetworkDownScript(cfg.Veth)), 0700); err != nil {
+		if err := writeFileNoSymlink(filepath.Join(cfg.ConfDir, "network-down.sh"), []byte(RenderNetworkDownScript(cfg.Veth)), 0700); err != nil {
 			taskErr = err
 			return
 		}
-		if err := os.WriteFile(filepath.Join(cfg.ConfDir, "restore.sh"), []byte(RenderRestoreScript(cfg.Machine, cfg.PhysicalNIC, cfg.Rootfs, cfg.ConfDir, cfg.ServiceName, cfg.Autostart)), 0700); err != nil {
+		if err := writeFileNoSymlink(filepath.Join(cfg.ConfDir, "restore.sh"), []byte(RenderRestoreScript(cfg.Machine, cfg.PhysicalNIC, cfg.Rootfs, cfg.ConfDir, cfg.ServiceName, cfg.Autostart)), 0700); err != nil {
 			taskErr = err
 			return
 		}
 
 		logFn("3. 生成并校验 systemd service unit: " + cfg.ServicePath)
-		if err := os.WriteFile(cfg.ServicePath, []byte(RenderServiceUnit(*cfg)), 0644); err != nil {
+		if err := writeFileNoSymlink(cfg.ServicePath, []byte(RenderServiceUnit(*cfg)), 0644); err != nil {
 			taskErr = err
 			return
 		}

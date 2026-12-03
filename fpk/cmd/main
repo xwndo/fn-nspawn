@@ -1,6 +1,11 @@
 #!/bin/bash
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
+if [ -z "${TRIM_APPDEST:-}" ] || [ -z "${TRIM_PKGVAR:-}" ] || [ -z "${TRIM_PKGETC:-}" ]; then
+    echo "缺少必要的飞牛环境变量 (TRIM_APPDEST/TRIM_PKGVAR/TRIM_PKGETC)" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+    exit 1
+fi
+
 BIN="${TRIM_APPDEST}/bin/fn-nspawn"
 SOCK_FILE="${TRIM_APPDEST}/app.sock"
 PID_FILE="${TRIM_PKGVAR}/fn-nspawn.pid"
@@ -10,8 +15,10 @@ is_running() {
     if [ -f "$PID_FILE" ]; then
         local pid
         pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            return 0
+        if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+            if [ ! -r "/proc/$pid/cmdline" ] || grep -qa "fn-nspawn" "/proc/$pid/cmdline" 2>/dev/null; then
+                return 0
+            fi
         fi
     fi
     return 1
@@ -36,13 +43,17 @@ case "${1:-}" in
         echo "$pid" > "$PID_FILE"
 
         for _ in 1 2 3 4 5 6 7 8 9 10; do
-            if [ -S "$SOCK_FILE" ] && kill -0 "$pid" 2>/dev/null; then
+            if ! kill -0 "$pid" 2>/dev/null; then
+                break
+            fi
+            if [ -S "$SOCK_FILE" ]; then
                 exit 0
             fi
             sleep 0.5
         done
 
-        echo "fn-nspawn 启动超时，请检查日志: $LOG_FILE" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+        rm -f "$PID_FILE" "$SOCK_FILE"
+        echo "fn-nspawn 启动失败或超时，请检查日志: $LOG_FILE" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
         exit 1
         ;;
     stop)

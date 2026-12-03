@@ -97,7 +97,11 @@ func RenderServiceUnit(cfg ContainerConfig) string {
 		sb.WriteString("Type=notify\n")
 		sb.WriteString("NotifyAccess=all\n")
 	}
-	sb.WriteString("TimeoutStartSec=240\n\n")
+	sb.WriteString("TimeoutStartSec=240\n")
+	if isOpenWrt {
+		sb.WriteString("TimeoutStopSec=15\n")
+	}
+	sb.WriteString("\n")
 	sb.WriteString("# 开机早期存储池与 OVS 可能尚未挂载/就绪，先于 / 上轮询等待 rootfs 与 OVS 网桥就绪。\n")
 	tunPrep := ""
 	if cfg.EnableTun {
@@ -127,19 +131,24 @@ func RenderServiceUnit(cfg ContainerConfig) string {
 	}
 	sb.WriteString("\nRestart=on-failure\n")
 	sb.WriteString("RestartForceExitStatus=133\n")
-	sb.WriteString("SuccessExitStatus=133\n")
+	sb.WriteString("SuccessExitStatus=133 143 SIGTERM\n")
 	sb.WriteString("RestartSec=3\n\n")
 	sb.WriteString("[Install]\n")
 	sb.WriteString("WantedBy=multi-user.target\n")
 	return sb.String()
 }
 
+func bashSingleQuote(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func RenderNetworkUpScript(physicalNIC, veth string) string {
 	return fmt.Sprintf(`#!/bin/bash
 set -Eeuo pipefail
 
-PHYSICAL_NIC=%q
-VETH=%q
+PHYSICAL_NIC=%s
+VETH=%s
 
 command -v ovs-vsctl >/dev/null 2>&1 || {
   echo "[ERROR] ovs-vsctl 不存在" >&2
@@ -182,14 +191,14 @@ ip link set "$VETH" up
 ovs-vsctl --may-exist add-port "$OVS_BRIDGE" "$VETH"
 
 echo "[OK] $VETH 已接入 OVS Bridge：$OVS_BRIDGE"
-`, physicalNIC, veth)
+`, bashSingleQuote(physicalNIC), bashSingleQuote(veth))
 }
 
 func RenderNetworkDownScript(veth string) string {
 	return fmt.Sprintf(`#!/bin/bash
 set -Eeuo pipefail
 
-VETH=%q
+VETH=%s
 
 command -v ovs-vsctl >/dev/null 2>&1 || exit 0
 
@@ -198,7 +207,7 @@ CURRENT_BRIDGE="$(ovs-vsctl port-to-br "$VETH" 2>/dev/null || true)"
 if [[ -n "$CURRENT_BRIDGE" ]]; then
   ovs-vsctl --if-exists del-port "$CURRENT_BRIDGE" "$VETH"
 fi
-`, veth)
+`, bashSingleQuote(veth))
 }
 
 func RenderRestoreScript(machine, physicalNIC, rootfs, confDir, serviceName string, autostart bool) string {
@@ -209,13 +218,13 @@ func RenderRestoreScript(machine, physicalNIC, rootfs, confDir, serviceName stri
 	return fmt.Sprintf(`#!/bin/bash
 set -Eeuo pipefail
 
-MACHINE=%q
-PHYSICAL_NIC=%q
-ROOTFS=%q
-CONFIG=%q
+MACHINE=%s
+PHYSICAL_NIC=%s
+ROOTFS=%s
+CONFIG=%s
 AUTOSTART=%s
 
-NSPAWN_SERVICE_NAME=%q
+NSPAWN_SERVICE_NAME=%s
 OLD_NETWORK_SERVICE_NAME="nspawn-${MACHINE}-network.service"
 
 [[ $EUID -eq 0 ]] || {
@@ -275,5 +284,5 @@ systemctl restart "$NSPAWN_SERVICE_NAME"
 
 echo "[OK] $MACHINE 已恢复并重新接入 OVS。"
 machinectl list
-`, machine, physicalNIC, rootfs, confDir, autoFlag, serviceName)
+`, bashSingleQuote(machine), bashSingleQuote(physicalNIC), bashSingleQuote(rootfs), bashSingleQuote(confDir), autoFlag, bashSingleQuote(serviceName))
 }

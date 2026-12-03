@@ -1,12 +1,15 @@
 package nspawn
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -87,7 +90,76 @@ var distroMetaMap = map[string]struct {
 var (
 	reProxmoxHref     = regexp.MustCompile(`(?i)href="([^"]+\.tar\.(?:zst|xz|gz))"`)
 	reProxmoxFilename = regexp.MustCompile(`^([a-z0-9]+)-([a-z0-9._-]+?)_([^_]+)_(amd64|arm64)\.(tar\.(?:zst|xz|gz))$`)
+	reOnlineSHA256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
+
+const maxOnlineImageBytes int64 = 4 << 30 // 4 GiB safety cap
+
+func isForbiddenOnlineIP(ip net.IP) bool {
+	return ip == nil ||
+		ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+func newSafeOnlineHTTPClient(timeout time.Duration) *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	dialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("非法目标地址: %w", err)
+		}
+		lowerHost := strings.ToLower(strings.TrimSpace(host))
+		if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") || strings.HasSuffix(lowerHost, ".local") {
+			return nil, fmt.Errorf("禁止访问本地主机: %s", host)
+		}
+		if ip := net.ParseIP(lowerHost); ip != nil {
+			if isForbiddenOnlineIP(ip) {
+				return nil, fmt.Errorf("禁止访问内网或回环 IP: %s", ip.String())
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("解析主机 %s 失败: %v", host, err)
+		}
+		for _, ipAddr := range ips {
+			if isForbiddenOnlineIP(ipAddr.IP) {
+				return nil, fmt.Errorf("禁止访问解析到内网或保留地址的主机: %s (%s)", host, ipAddr.IP.String())
+			}
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("在线镜像请求重定向次数过多")
+			}
+			if req.URL.Scheme != "https" || req.URL.User != nil {
+				return fmt.Errorf("在线镜像仅允许 HTTPS 重定向")
+			}
+			host := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
+			if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+				return fmt.Errorf("禁止重定向到本地主机: %s", host)
+			}
+			if ip := net.ParseIP(host); ip != nil && isForbiddenOnlineIP(ip) {
+				return fmt.Errorf("禁止重定向到内网或回环 IP: %s", ip.String())
+			}
+			return nil
+		},
+	}
+}
 
 func OnlineImageSources() []OnlineImageSource {
 	return []OnlineImageSource{
@@ -133,13 +205,32 @@ func findOnlineImageSource(id string) (OnlineImageSource, bool) {
 }
 
 func IsAllowedOnlineImageURL(rawURL string) bool {
-	u := strings.TrimSpace(rawURL)
-	if !strings.HasPrefix(u, "https://") {
+	if hasControlChars(rawURL) {
 		return false
 	}
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" || strings.ContainsAny(raw, " \t") || strings.Contains(strings.ToLower(raw), "%2e") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+		return false
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
 	for _, src := range OnlineImageSources() {
-		prefix := strings.TrimRight(src.BaseURL, "/") + "/"
-		if strings.HasPrefix(u, prefix) {
+		srcURL, sErr := url.Parse(src.BaseURL)
+		if sErr != nil {
+			continue
+		}
+		if !strings.EqualFold(u.Hostname(), srcURL.Hostname()) || u.Port() != srcURL.Port() {
+			continue
+		}
+		basePath := strings.TrimRight(srcURL.Path, "/") + "/"
+		if strings.HasPrefix(u.Path, basePath) {
 			return true
 		}
 	}
@@ -152,11 +243,11 @@ func onlineCachePath(baseRoot, sourceID, filename string) string {
 		cleanRoot = "/vol1/nspawn"
 	}
 	safeSource := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(strings.TrimSpace(sourceID))
-	if safeSource == "" {
+	if safeSource == "" || safeSource == "." {
 		safeSource = "online"
 	}
 	safeFile := filepath.Base(strings.TrimSpace(filename))
-	if safeFile == "" || safeFile == "." || safeFile == "/" {
+	if safeFile == "" || safeFile == "." || safeFile == ".." || safeFile == "/" {
 		safeFile = "rootfs.tar.xz"
 	}
 	return filepath.Join(cleanRoot, ".image-cache", safeSource, safeFile)
@@ -244,7 +335,11 @@ func parseSimpleStreamsCatalog(data []byte, sourceID, baseURL, targetArch string
 		if relTitle == "" {
 			relTitle = rel
 		}
-		fullURL := baseTrim + "/" + strings.TrimLeft(chosenRoot.Path, "/")
+		cleanItemPath := strings.TrimLeft(strings.TrimSpace(chosenRoot.Path), "/")
+		if cleanItemPath == "" || hasControlChars(cleanItemPath) || strings.ContainsAny(cleanItemPath, "?#") || strings.Contains(cleanItemPath, "..") || strings.Contains(cleanItemPath, "://") {
+			continue
+		}
+		fullURL := baseTrim + "/" + cleanItemPath
 		buildSanitized := strings.NewReplacer(":", "-", "/", "-").Replace(chosenVer)
 		safeRel := strings.NewReplacer("/", "-", ":", "-").Replace(rel)
 		filename := fmt.Sprintf("%s-%s-%s-%s.tar.xz", distro, safeRel, arch, buildSanitized)
@@ -449,7 +544,7 @@ func (m *Manager) ListOnlineImageCatalog(sourceID, arch string, forceRefresh boo
 		items = append([]OnlineImageItem(nil), cachedEntry.items...)
 		fetchedAt = cachedEntry.fetchedAt
 	} else {
-		client := &http.Client{Timeout: 25 * time.Second}
+		client := newSafeOnlineHTTPClient(25 * time.Second)
 		indexURL := strings.TrimRight(src.BaseURL, "/") + "/streams/v1/images.json"
 		if src.Format == "proxmox" {
 			indexURL = strings.TrimRight(src.BaseURL, "/") + "/"
@@ -470,9 +565,12 @@ func (m *Manager) ListOnlineImageCatalog(sourceID, arch string, forceRefresh boo
 		}
 
 		const maxIndexSize = 16 << 20 // 16 MiB safety bound
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxIndexSize))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxIndexSize+1))
 		if err != nil {
 			return nil, fmt.Errorf("读取 %s 镜像目录失败: %w", src.Name, err)
+		}
+		if len(body) > maxIndexSize {
+			return nil, fmt.Errorf("%s 镜像索引文件过大（超过 16 MiB 限制）", src.Name)
 		}
 
 		if src.Format == "proxmox" {
@@ -591,10 +689,17 @@ func (m *Manager) DownloadOnlineImage(logFn func(string), rawURL, sourceID, file
 	if !IsAllowedOnlineImageURL(rawURL) {
 		return "", fmt.Errorf("非法的在线镜像下载地址（仅允许内置可信镜像源 HTTPS 地址）")
 	}
+	expectedSHA256 = strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if expectedSHA256 != "" && !reOnlineSHA256Hex.MatchString(expectedSHA256) {
+		return "", fmt.Errorf("非法的在线镜像 SHA256 校验格式")
+	}
 	if filename == "" {
 		filename = filepath.Base(rawURL)
 	}
 	destPath := onlineCachePath(baseRoot, sourceID, filename)
+	if stL, lErr := os.Lstat(destPath); lErr == nil && stL.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("安全策略禁止覆盖镜像缓存符号链接: %s", destPath)
+	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
 		return "", err
 	}
@@ -602,7 +707,6 @@ func (m *Manager) DownloadOnlineImage(logFn func(string), rawURL, sourceID, file
 	unlock := m.lockImageDownload(destPath)
 	defer unlock()
 
-	expectedSHA256 = strings.ToLower(strings.TrimSpace(expectedSHA256))
 	if st, err := os.Stat(destPath); err == nil && !st.IsDir() && st.Size() > 0 {
 		if expectedSHA256 == "" {
 			logFn("[OK] 命中本地镜像缓存，直接复用: " + destPath)
@@ -617,7 +721,7 @@ func (m *Manager) DownloadOnlineImage(logFn func(string), rawURL, sourceID, file
 	}
 
 	logFn("   正在下载在线系统镜像: " + rawURL)
-	client := &http.Client{Timeout: 15 * time.Minute}
+	client := newSafeOnlineHTTPClient(15 * time.Minute)
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
@@ -631,6 +735,9 @@ func (m *Manager) DownloadOnlineImage(logFn func(string), rawURL, sourceID, file
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("下载镜像返回 HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength > maxOnlineImageBytes {
+		return "", fmt.Errorf("镜像体积超过 %d 字节限制", maxOnlineImageBytes)
 	}
 
 	outFile, err := os.CreateTemp(filepath.Dir(destPath), ".download-*")
@@ -652,10 +759,14 @@ func (m *Manager) DownloadOnlineImage(logFn func(string), rawURL, sourceID, file
 	lastLogAt := time.Now()
 	lastPct := -1
 	buf := make([]byte, 64*1024)
+	limitedBody := io.LimitReader(resp.Body, maxOnlineImageBytes+1)
 
 	for {
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := limitedBody.Read(buf)
 		if n > 0 {
+			if downloaded+int64(n) > maxOnlineImageBytes {
+				return "", fmt.Errorf("下载镜像流体积超过 %d 字节上限，已中止下载", maxOnlineImageBytes)
+			}
 			if _, err := outFile.Write(buf[:n]); err != nil {
 				return "", err
 			}

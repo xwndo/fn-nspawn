@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +15,16 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+const defaultMaxJSONBodyBytes int64 = 2 << 20
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst interface{}, maxBytes int64) error {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxJSONBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	return json.NewDecoder(r.Body).Decode(dst)
 }
 
 func writeErr(w http.ResponseWriter, status int, err error) {
@@ -116,12 +127,16 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.cfgStore.Get())
 	case http.MethodPut:
 		var next config.AppConfig
-		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+		if err := decodeJSONBody(w, r, &next, defaultMaxJSONBodyBytes); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 		if err := s.cfgStore.Save(next); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+			status := http.StatusInternalServerError
+			if errors.Is(err, config.ErrInvalidConfig) {
+				status = http.StatusBadRequest
+			}
+			writeErr(w, status, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, s.cfgStore.Get())
@@ -143,7 +158,11 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/tasks/")
+	id := strings.Trim(strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/tasks/")), "/")
+	if id == "" || strings.Contains(id, "/") {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "非法的任务 ID"})
+		return
+	}
 	rec, ok := s.mgr.Tasks().Get(id)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "任务不存在"})
@@ -158,7 +177,7 @@ func (s *Server) handleImportPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req nspawn.ImportPreviewRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -176,7 +195,7 @@ func (s *Server) handleImportContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req nspawn.ImportContainerRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -199,7 +218,7 @@ func (s *Server) handleContainers(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
 		var req nspawn.CreateContainerRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -222,6 +241,10 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	machine := parts[0]
+	if strings.ContainsAny(machine, "\r\n\x00") || machine == "." || machine == ".." {
+		writeErr(w, http.StatusBadRequest, errors.New("非法的容器名称"))
+		return
+	}
 
 	// /api/containers/{machine}
 	if len(parts) == 1 {
@@ -257,12 +280,16 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Action string `json:"action"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeJSONBody(w, r, &body, defaultMaxJSONBodyBytes); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 		if err := s.mgr.ControlService(machine, body.Action); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+			status := http.StatusInternalServerError
+			if strings.Contains(err.Error(), "不支持的操作") || strings.Contains(err.Error(), "未找到容器") {
+				status = http.StatusBadRequest
+			}
+			writeErr(w, status, err)
 			return
 		}
 		info, _ := s.mgr.GetContainer(machine)
@@ -274,7 +301,7 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req nspawn.UpdateConfigRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -315,7 +342,7 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req nspawn.MigrateContainerRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -351,7 +378,7 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusOK, snaps)
 			case http.MethodPost:
 				var req nspawn.CreateSnapshotRequest
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 					writeErr(w, http.StatusBadRequest, err)
 					return
 				}
@@ -388,7 +415,7 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		if len(parts) == 3 && parts[2] == "export" && r.Method == http.MethodPost {
 			var req nspawn.ExportImageRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 				writeErr(w, http.StatusBadRequest, err)
 				return
 			}
@@ -416,7 +443,7 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req nspawn.RollbackRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -439,7 +466,7 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusOK, res)
 			case http.MethodPut:
 				var req nspawn.SpecBackup
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				if err := decodeJSONBody(w, r, &req, defaultMaxJSONBodyBytes); err != nil {
 					writeErr(w, http.StatusBadRequest, err)
 					return
 				}
@@ -458,7 +485,7 @@ func (s *Server) handleContainerRoute(w http.ResponseWriter, r *http.Request) {
 			var body struct {
 				Kind string `json:"kind"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			if err := decodeJSONBody(w, r, &body, defaultMaxJSONBodyBytes); err != nil {
 				writeErr(w, http.StatusBadRequest, err)
 				return
 			}

@@ -82,12 +82,37 @@ func sanitizeTag(tag string, fallback string) string {
 	for _, r := range tag {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
 			cleanTag.WriteRune(r)
+			if cleanTag.Len() >= 64 {
+				break
+			}
 		}
 	}
 	if cleanTag.Len() == 0 {
 		return fallback
 	}
 	return cleanTag.String()
+}
+
+func validateSafeContainerPath(label, raw string) (string, error) {
+	val := strings.TrimSpace(raw)
+	if val == "" || hasControlChars(val) || !isAbsHostOrContainerPath(val) {
+		return "", fmt.Errorf("非法的%s路径: %s", label, raw)
+	}
+	clean := filepath.Clean(val)
+	if isCriticalHostDir(clean) {
+		return "", fmt.Errorf("拒绝操作受保护系统目录 (%s): %s", label, raw)
+	}
+	return clean, nil
+}
+
+func validateSafeSingleEntryName(label, machine, name string, requireMachinePrefix bool) error {
+	if name == "" || hasControlChars(name) || strings.ContainsAny(name, `/\`) || name == "." || name == ".." || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("非法的%s名称: %s", label, name)
+	}
+	if requireMachinePrefix && machine != "" && !strings.HasPrefix(name, machine+"-") {
+		return fmt.Errorf("%s名称与容器不匹配: %s", label, name)
+	}
+	return nil
 }
 
 func (m *Manager) CreateSnapshot(machine string, req CreateSnapshotRequest) (*SnapshotInfo, error) {
@@ -107,14 +132,25 @@ func (m *Manager) createSnapshotUnlocked(machine string, req CreateSnapshotReque
 	if !info.Runtime.RootfsExists || !info.Runtime.RootfsIsBtrfs {
 		return nil, fmt.Errorf("容器 rootfs 不是有效的 Btrfs 子卷: %s", info.Config.Rootfs)
 	}
+	snapDir, err := validateSafeContainerPath("快照目录", info.Config.SnapshotDir)
+	if err != nil {
+		return nil, err
+	}
+	rootfsDir, err := validateSafeContainerPath("rootfs", info.Config.Rootfs)
+	if err != nil {
+		return nil, err
+	}
 
 	tag := sanitizeTag(req.Tag, "manual")
-	if err := os.MkdirAll(info.Config.SnapshotDir, 0755); err != nil {
+	if err := os.MkdirAll(snapDir, 0755); err != nil {
 		return nil, err
 	}
 
 	snapName := fmt.Sprintf("%s-%s-%s", info.Config.Machine, tag, time.Now().Format("20060102-150405"))
-	snapPath := filepath.Join(info.Config.SnapshotDir, snapName)
+	snapPath := filepath.Join(snapDir, snapName)
+	if err := rejectSymlinkPath(snapPath); err != nil {
+		return nil, err
+	}
 
 	wasRunning := info.Runtime.ActiveState == "active"
 	stopped := false
@@ -129,7 +165,7 @@ func (m *Manager) createSnapshotUnlocked(machine string, req CreateSnapshotReque
 	if req.ReadOnly {
 		args = append(args, "-r")
 	}
-	args = append(args, info.Config.Rootfs, snapPath)
+	args = append(args, rootfsDir, snapPath)
 
 	out, snapErr := exec.Command("btrfs", args...).CombinedOutput()
 	if stopped {
@@ -166,13 +202,21 @@ func (m *Manager) deleteSnapshotUnlocked(machine string, snapName string) error 
 	if err != nil {
 		return err
 	}
-	if snapName == "" || strings.ContainsAny(snapName, `/\`) || snapName == "." || snapName == ".." {
-		return fmt.Errorf("非法的快照名称: %s", snapName)
+	snapDir, err := validateSafeContainerPath("快照目录", info.Config.SnapshotDir)
+	if err != nil {
+		return err
 	}
-	if !strings.HasPrefix(snapName, info.Config.Machine+"-") {
-		return fmt.Errorf("快照名称与容器不匹配: %s", snapName)
+	if err := validateSafeSingleEntryName("快照", info.Config.Machine, snapName, true); err != nil {
+		return err
 	}
-	snapPath := filepath.Join(info.Config.SnapshotDir, snapName)
+	snapPath := filepath.Join(snapDir, snapName)
+	st, err := os.Lstat(snapPath)
+	if err != nil {
+		return fmt.Errorf("快照目录不存在或不可访问: %v", err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return fmt.Errorf("拒绝删除非常规快照目录或符号链接: %s", snapPath)
+	}
 	if out, err := exec.Command("btrfs", "subvolume", "delete", snapPath).CombinedOutput(); err != nil {
 		return fmt.Errorf("删除快照失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -184,12 +228,33 @@ func (m *Manager) StartRollbackTask(machine string, req RollbackRequest) (*TaskR
 	if err != nil {
 		return nil, err
 	}
-	if req.SnapshotName == "" || strings.ContainsAny(req.SnapshotName, `/\`) {
-		return nil, fmt.Errorf("非法的快照名称: %s", req.SnapshotName)
+	if info.Config.Layout == LayoutExternal {
+		return nil, fmt.Errorf("外部运行容器不支持快照回滚，请先迁移为标准容器")
 	}
-	snapPath := filepath.Join(info.Config.SnapshotDir, req.SnapshotName)
+	if err := validateServiceNameAny(info.Config.ServiceName); err != nil {
+		return nil, err
+	}
+	snapDir, err := validateSafeContainerPath("快照目录", info.Config.SnapshotDir)
+	if err != nil {
+		return nil, err
+	}
+	rootfsDir, err := validateSafeContainerPath("rootfs", info.Config.Rootfs)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSafeSingleEntryName("快照", info.Config.Machine, req.SnapshotName, true); err != nil {
+		return nil, err
+	}
+	snapPath := filepath.Join(snapDir, req.SnapshotName)
+	snapSt, err := os.Lstat(snapPath)
+	if err != nil || snapSt.Mode()&os.ModeSymlink != 0 || !snapSt.IsDir() {
+		return nil, fmt.Errorf("快照目录无效或为符号链接: %s", snapPath)
+	}
 	if err := execRunTimeout(defaultProbeTimeout, "btrfs", "subvolume", "show", snapPath); err != nil {
 		return nil, fmt.Errorf("快照不是有效的 Btrfs 子卷: %s", snapPath)
+	}
+	if lst, err := os.Lstat(rootfsDir); err == nil && lst.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("容器 rootfs 为符号链接，拒绝回滚: %s", rootfsDir)
 	}
 
 	releaseOp, err := m.acquireContainerOp("rollback", machine)
@@ -218,6 +283,7 @@ func (m *Manager) StartRollbackTask(machine string, req RollbackRequest) (*TaskR
 			taskErr = fmt.Errorf("停止容器失败: %v", err)
 			return
 		}
+		_ = exec.Command("systemctl", "reset-failed", cfg.ServiceName).Run()
 		machinectlBin := lookBinary("machinectl", "/usr/bin/machinectl", "/bin/machinectl")
 		for i := 0; i < 15; i++ {
 			actOut, _ := execOutputTimeout(2*time.Second, "systemctl", "is-active", cfg.ServiceName)
@@ -274,6 +340,7 @@ func (m *Manager) StartRollbackTask(machine string, req RollbackRequest) (*TaskR
 
 		// 5. Start container
 		logFn("5. 启动容器服务 " + cfg.ServiceName)
+		m.clearManualStop(cfg.Machine)
 		if err := runCmdLogged(logFn, "systemctl", "start", cfg.ServiceName); err != nil {
 			taskErr = fmt.Errorf("启动容器失败: %v", err)
 			return
@@ -365,6 +432,10 @@ func validateExportImageRequest(cfg ContainerConfig, req ExportImageRequest) (st
 	if exportsDir == "" {
 		return "", "", "", "", fmt.Errorf("当前容器未配置镜像导出目录")
 	}
+	cleanExportsDir, err := validateSafeContainerPath("镜像导出目录", exportsDir)
+	if err != nil {
+		return "", "", "", "", err
+	}
 
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
@@ -381,18 +452,28 @@ func validateExportImageRequest(cfg ContainerConfig, req ExportImageRequest) (st
 
 	srcDir := cfg.Rootfs
 	if snap := strings.TrimSpace(req.SourceSnapshot); snap != "" {
-		if strings.ContainsAny(snap, `/\`) || snap == "." || snap == ".." {
-			return "", "", "", "", fmt.Errorf("非法的快照名称: %s", snap)
+		snapDir, err := validateSafeContainerPath("快照目录", cfg.SnapshotDir)
+		if err != nil {
+			return "", "", "", "", err
 		}
-		srcDir = filepath.Join(cfg.SnapshotDir, snap)
+		if err := validateSafeSingleEntryName("快照", cfg.Machine, snap, true); err != nil {
+			return "", "", "", "", err
+		}
+		srcDir = filepath.Join(snapDir, snap)
+	} else {
+		cleanRootfs, err := validateSafeContainerPath("rootfs", cfg.Rootfs)
+		if err != nil {
+			return "", "", "", "", err
+		}
+		srcDir = cleanRootfs
 	}
-	if st, err := os.Stat(srcDir); err != nil || !st.IsDir() {
-		return "", "", "", "", fmt.Errorf("导出源目录不存在: %s", srcDir)
+	if st, err := os.Lstat(srcDir); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return "", "", "", "", fmt.Errorf("导出源目录不存在或为符号链接: %s", srcDir)
 	}
 
 	tag := sanitizeTag(req.Tag, "image")
 	outName := fmt.Sprintf("%s-%s-%s.%s", cfg.Machine, tag, time.Now().Format("20060102-150405"), format)
-	return exportsDir, format, srcDir, filepath.Join(exportsDir, outName), nil
+	return cleanExportsDir, format, srcDir, filepath.Join(cleanExportsDir, outName), nil
 }
 
 func (m *Manager) exportImageSync(logFn func(string), info *ContainerInfo, req ExportImageRequest) (string, error) {
@@ -409,6 +490,7 @@ func (m *Manager) exportImageSync(logFn func(string), info *ContainerInfo, req E
 			_ = exec.Command("btrfs", "subvolume", "delete", tempSnap).Run()
 		}
 		if stoppedForExport {
+			m.clearManualStop(cfg.Machine)
 			_ = exec.Command("systemctl", "start", cfg.ServiceName).Run()
 		}
 	}()
@@ -424,6 +506,7 @@ func (m *Manager) exportImageSync(logFn func(string), info *ContainerInfo, req E
 			if err := runCmdLogged(logFn, "systemctl", "stop", cfg.ServiceName); err != nil {
 				return "", fmt.Errorf("停止容器失败: %v", err)
 			}
+			_ = exec.Command("systemctl", "reset-failed", cfg.ServiceName).Run()
 			stoppedForExport = true
 			time.Sleep(2 * time.Second)
 		} else if info.Runtime.RootfsIsBtrfs && cfg.SnapshotDir != "" {
@@ -440,6 +523,12 @@ func (m *Manager) exportImageSync(logFn func(string), info *ContainerInfo, req E
 	}
 
 	tmpOut := outPath + ".tmp"
+	if err := rejectSymlinkPath(tmpOut); err != nil {
+		return "", err
+	}
+	if err := rejectSymlinkPath(outPath); err != nil {
+		return "", err
+	}
 	logFn(fmt.Sprintf("2. 开始打包压缩 rootfs -> %s（耗时视容器体积而定，请耐心等待）...", outPath))
 	var tarArgs []string
 	if format == "tar.zst" {
@@ -511,16 +600,24 @@ func (m *Manager) deleteImageUnlocked(machine string, filename string) error {
 	if err != nil {
 		return err
 	}
-	if filename == "" || strings.ContainsAny(filename, `/\`) || filename == "." || filename == ".." || strings.HasPrefix(filename, ".") {
-		return fmt.Errorf("非法的镜像文件名: %s", filename)
+	if err := validateSafeSingleEntryName("镜像文件", "", filename, false); err != nil {
+		return err
 	}
 	exportsDir := info.Config.ExportsDir
 	if exportsDir == "" && info.Config.ContainerDir != "" {
 		exportsDir = filepath.Join(info.Config.ContainerDir, "images", "exports")
 	}
-	target := filepath.Join(exportsDir, filename)
-	if _, err := os.Stat(target); err != nil {
+	cleanExportsDir, err := validateSafeContainerPath("镜像导出目录", exportsDir)
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(cleanExportsDir, filename)
+	st, err := os.Lstat(target)
+	if err != nil {
 		return fmt.Errorf("镜像文件不存在: %s", target)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return fmt.Errorf("拒绝删除非常规镜像文件或符号链接: %s", target)
 	}
 	return os.Remove(target)
 }

@@ -33,7 +33,9 @@ $env:CGO_ENABLED = "0"
 $env:GOOS = "linux"
 $env:GOARCH = $Arch
 go mod tidy
+if ($LASTEXITCODE -ne 0) { throw "go mod tidy failed with exit code $LASTEXITCODE" }
 go build -ldflags="-s -w -X fn-nspawn/internal/nspawn.AppVersion=$AppVersion" -o "fpk\app\bin\fn-nspawn" .
+if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 
 Write-Host "[2/5] Updating manifest platform=$FnPlatform..."
 $manifestUpdated = [System.Text.RegularExpressions.Regex]::Replace($manifestRaw, '(?m)^platform\s*=.*$', "platform=$FnPlatform")
@@ -68,6 +70,7 @@ Remove-Item -Force "fpk\*.fpk" -ErrorAction SilentlyContinue
 Push-Location "fpk"
 try {
   & $fnpackExe build
+  if ($LASTEXITCODE -ne 0) { throw "fnpack build failed with exit code $LASTEXITCODE" }
 } finally {
   Pop-Location
 }

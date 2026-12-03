@@ -56,7 +56,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("监听 Unix Socket 失败 (%s): %v", *socketPath, err)
 		}
-		_ = os.Chmod(*socketPath, 0666)
+		server.ConfigureUnixSocketPermissions(*socketPath)
 		listeners = append(listeners, unixLn)
 		log.Printf("fn-nspawn 已监听 Unix Socket: %s", *socketPath)
 	}

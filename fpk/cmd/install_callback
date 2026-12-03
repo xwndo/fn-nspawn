@@ -25,10 +25,12 @@ detect_ovs_nic() {
 }
 
 CFG_FILE="${TRIM_PKGETC}/config.json"
-if [ ! -f "$CFG_FILE" ] && [ -n "${wizard_base_root:-}" ]; then
-    SAFE_BASE_ROOT="$(json_escape "${wizard_base_root}")"
-    SAFE_NIC="$(json_escape "$(detect_ovs_nic)")"
-    cat > "$CFG_FILE" <<EOF
+if [ ! -f "$CFG_FILE" ] && [ ! -L "$CFG_FILE" ] && [ -n "${wizard_base_root:-}" ]; then
+    CLEAN_BASE_ROOT="$(printf '%s' "${wizard_base_root}" | tr -d '\r\n\000')"
+    if [[ "$CLEAN_BASE_ROOT" == /* && "$CLEAN_BASE_ROOT" != "/" ]]; then
+        SAFE_BASE_ROOT="$(json_escape "${CLEAN_BASE_ROOT}")"
+        SAFE_NIC="$(json_escape "$(detect_ovs_nic)")"
+        (umask 077 && cat > "$CFG_FILE" <<EOF
 {
   "standard_base_root": "${SAFE_BASE_ROOT}",
   "base_roots": [
@@ -41,6 +43,8 @@ if [ ! -f "$CFG_FILE" ] && [ -n "${wizard_base_root:-}" ]; then
   "default_tmp_size": "4G"
 }
 EOF
-    chmod 644 "$CFG_FILE" 2>/dev/null || true
+        )
+        chmod 600 "$CFG_FILE" 2>/dev/null || true
+    fi
 fi
 exit 0

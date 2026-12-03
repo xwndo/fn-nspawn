@@ -15,8 +15,11 @@ func (m *Manager) StartMigrateTask(machine string, req MigrateContainerRequest) 
 		return nil, err
 	}
 	srcCfg := info.Config
-	if srcCfg.Rootfs == "" || srcCfg.Rootfs == "/" {
-		return nil, fmt.Errorf("未识别到容器有效的 rootfs 路径，无法迁移")
+	if _, err := validateSafeContainerPath("源 rootfs", srcCfg.Rootfs); err != nil {
+		return nil, fmt.Errorf("未识别到容器有效的 rootfs 路径，无法迁移: %w", err)
+	}
+	if err := rejectSymlinkPath(srcCfg.Rootfs); err != nil {
+		return nil, err
 	}
 	if st, err := os.Stat(srcCfg.Rootfs); err != nil || !st.IsDir() {
 		return nil, fmt.Errorf("源容器 rootfs 目录不存在或不可访问: %s", srcCfg.Rootfs)
@@ -29,8 +32,8 @@ func (m *Manager) StartMigrateTask(machine string, req MigrateContainerRequest) 
 	if targetMachine == "" {
 		targetMachine = srcCfg.Machine
 	}
-	if !reMachineName.MatchString(targetMachine) {
-		return nil, fmt.Errorf("目标容器名格式不正确: %s", targetMachine)
+	if err := validateMachineName(targetMachine); err != nil {
+		return nil, err
 	}
 	veth := "ve-" + targetMachine
 	if len(veth) > 15 {
@@ -42,9 +45,9 @@ func (m *Manager) StartMigrateTask(machine string, req MigrateContainerRequest) 
 	if targetBaseRoot == "" {
 		targetBaseRoot = appCfg.StandardBaseRoot
 	}
-	targetBaseRoot = filepath.Clean(targetBaseRoot)
-	if targetBaseRoot == "" || targetBaseRoot == "." || !filepath.IsAbs(targetBaseRoot) {
-		return nil, fmt.Errorf("目标标准容器根目录必须是绝对路径")
+	targetBaseRoot, err = validateSafeContainerPath("目标标准容器根目录", targetBaseRoot)
+	if err != nil {
+		return nil, err
 	}
 
 	paths := BuildStandardPaths(targetBaseRoot, targetMachine)
@@ -74,10 +77,10 @@ func (m *Manager) StartMigrateTask(machine string, req MigrateContainerRequest) 
 	if err := validatePhysicalNIC(nic); err != nil {
 		return nil, err
 	}
-	if err := exec.Command("ip", "link", "show", nic).Run(); err != nil {
+	if err := execRunTimeout(defaultProbeTimeout, "ip", "link", "show", "--", nic); err != nil {
 		return nil, fmt.Errorf("找不到物理网卡 %s，请在迁移窗口中重新选择", nic)
 	}
-	brOut, err := exec.Command("ovs-vsctl", "port-to-br", nic).Output()
+	brOut, err := execOutputTimeout(defaultProbeTimeout, "ovs-vsctl", "--", "port-to-br", nic)
 	if err != nil || strings.TrimSpace(string(brOut)) == "" {
 		return nil, fmt.Errorf("物理网卡 %s 当前未开启 OVS（未加入任何 OVS Bridge），请先在飞牛网络设置中开启该网卡的 OVS", nic)
 	}
@@ -95,6 +98,50 @@ func (m *Manager) StartMigrateTask(machine string, req MigrateContainerRequest) 
 	task := m.tasks.Create("migrate-standard", targetMachine)
 	go m.runMigrateTask(task.ID, info, paths, targetMachine, veth, nic, autostart, req.StartNow, releaseOp)
 	return task, nil
+}
+
+func resolveInRootfsNoSymlink(rootfs, relPath string) (string, error) {
+	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
+	if filepath.IsAbs(cleanRel) || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("非法的容器内相对路径: %s", relPath)
+	}
+	cur := rootfs
+	for _, seg := range strings.Split(cleanRel, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		if st, err := os.Lstat(cur); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("拒绝通过容器内符号链接访问路径: %s", cur)
+		}
+	}
+	return cur, nil
+}
+
+func readFileInRootfsNoSymlink(rootfs, relPath string) ([]byte, error) {
+	p, err := resolveInRootfsNoSymlink(rootfs, relPath)
+	if err != nil {
+		return nil, err
+	}
+	return readFileBounded(p, 1<<20)
+}
+
+func writeFileInRootfsNoSymlink(rootfs, relPath string, data []byte, perm os.FileMode) error {
+	dirRel := filepath.Dir(relPath)
+	if dirRel != "." && dirRel != "" {
+		parent, err := resolveInRootfsNoSymlink(rootfs, dirRel)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(parent, 0755); err != nil {
+			return err
+		}
+	}
+	p, err := resolveInRootfsNoSymlink(rootfs, relPath)
+	if err != nil {
+		return err
+	}
+	return writeFileNoSymlink(p, data, perm)
 }
 
 func updateMigratedContainerIdentityAndNet(rootfs, oldMachine, targetMachine string, srcCfg ContainerConfig) (initMode string, enableTun bool, distro string, containerUser string) {
@@ -116,59 +163,53 @@ func updateMigratedContainerIdentityAndNet(rootfs, oldMachine, targetMachine str
 
 	if initMode == InitModeOpenWrt {
 		if targetMachine != oldMachine {
-			_ = os.WriteFile(filepath.Join(rootfs, "etc/hostname"), []byte(targetMachine+"\n"), 0644)
-			sysCfgPath := filepath.Join(rootfs, "etc/config/system")
-			if b, err := os.ReadFile(sysCfgPath); err == nil {
+			_ = writeFileInRootfsNoSymlink(rootfs, "etc/hostname", []byte(targetMachine+"\n"), 0644)
+			if b, err := readFileInRootfsNoSymlink(rootfs, "etc/config/system"); err == nil {
 				lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
 				for i, l := range lines {
 					if strings.HasPrefix(strings.TrimSpace(l), "option hostname") {
 						lines[i] = fmt.Sprintf("\toption hostname '%s'", targetMachine)
 					}
 				}
-				_ = os.WriteFile(sysCfgPath, []byte(strings.Join(lines, "\n")), 0644)
+				_ = writeFileInRootfsNoSymlink(rootfs, "etc/config/system", []byte(strings.Join(lines, "\n")), 0644)
 			}
 		}
-		netCfgPath := filepath.Join(rootfs, "etc/config/network")
-		if b, err := os.ReadFile(netCfgPath); err != nil || !strings.Contains(string(b), "host0") {
-			_ = os.MkdirAll(filepath.Dir(netCfgPath), 0755)
-			if err == nil {
-				origBackup := netCfgPath + ".orig"
-				if _, sErr := os.Stat(origBackup); os.IsNotExist(sErr) {
-					_ = os.WriteFile(origBackup, b, 0644)
+		if b, err := readFileInRootfsNoSymlink(rootfs, "etc/config/network"); err != nil || !strings.Contains(string(b), "host0") {
+			if netCfgPath, pErr := resolveInRootfsNoSymlink(rootfs, "etc/config/network"); pErr == nil {
+				_ = os.MkdirAll(filepath.Dir(netCfgPath), 0755)
+				if err == nil {
+					if _, sErr := os.Lstat(netCfgPath + ".orig"); os.IsNotExist(sErr) {
+						_ = writeFileInRootfsNoSymlink(rootfs, "etc/config/network.orig", b, 0644)
+					}
 				}
+				_ = writeFileInRootfsNoSymlink(rootfs, "etc/config/network", []byte(renderOpenWrtHost0NetworkUCI()), 0644)
 			}
-			_ = os.WriteFile(netCfgPath, []byte(renderOpenWrtHost0NetworkUCI()), 0644)
 		}
-		dhcpCfgPath := filepath.Join(rootfs, "etc/config/dhcp")
 		var dhcpRaw string
-		if b, err := os.ReadFile(dhcpCfgPath); err == nil {
+		if b, err := readFileInRootfsNoSymlink(rootfs, "etc/config/dhcp"); err == nil {
 			dhcpRaw = string(b)
 		}
-		_ = os.WriteFile(dhcpCfgPath, []byte(ensureOpenWrtLanDHCPIgnored(dhcpRaw)), 0644)
+		_ = writeFileInRootfsNoSymlink(rootfs, "etc/config/dhcp", []byte(ensureOpenWrtLanDHCPIgnored(dhcpRaw)), 0644)
 		return initMode, enableTun, distro, containerUser
 	}
 
-	netDir := filepath.Join(rootfs, "etc/systemd/network")
-	_ = os.MkdirAll(netDir, 0755)
-	netCfgFile := filepath.Join(netDir, "20-host0.network")
-	if !fileExists(netCfgFile) {
+	if netCfgFile, err := resolveInRootfsNoSymlink(rootfs, "etc/systemd/network/20-host0.network"); err == nil && !fileExists(netCfgFile) {
 		netCfg := "[Match]\nName=host0\n\n[Network]\nDHCP=yes\n\n[DHCPv4]\nUseDNS=yes\nUseRoutes=yes\n"
-		_ = os.WriteFile(netCfgFile, []byte(netCfg), 0644)
+		_ = writeFileInRootfsNoSymlink(rootfs, "etc/systemd/network/20-host0.network", []byte(netCfg), 0644)
 	}
-	if systemdUnitExistsInRootfs(rootfs, "systemd-networkd.service") {
+	if _, err := resolveInRootfsNoSymlink(rootfs, "etc/systemd"); err == nil && systemdUnitExistsInRootfs(rootfs, "systemd-networkd.service") {
 		_ = exec.Command("systemctl", "--root="+rootfs, "enable", "systemd-networkd.service").Run()
 	}
 	if targetMachine != oldMachine {
-		_ = os.WriteFile(filepath.Join(rootfs, "etc/hostname"), []byte(targetMachine+"\n"), 0644)
-		hostsPath := filepath.Join(rootfs, "etc/hosts")
-		if hb, err := os.ReadFile(hostsPath); err == nil {
+		_ = writeFileInRootfsNoSymlink(rootfs, "etc/hostname", []byte(targetMachine+"\n"), 0644)
+		if hb, err := readFileInRootfsNoSymlink(rootfs, "etc/hosts"); err == nil {
 			updated := string(hb)
 			if oldMachine != "" && strings.Contains(updated, oldMachine) {
 				updated = strings.ReplaceAll(updated, oldMachine, targetMachine)
 			} else if !strings.Contains(updated, targetMachine) {
 				updated = strings.TrimRight(updated, "\n") + fmt.Sprintf("\n127.0.1.1 %s\n", targetMachine)
 			}
-			_ = os.WriteFile(hostsPath, []byte(updated), 0644)
+			_ = writeFileInRootfsNoSymlink(rootfs, "etc/hosts", []byte(updated), 0644)
 		}
 	}
 	return initMode, enableTun, distro, containerUser
@@ -219,8 +260,8 @@ func (m *Manager) runMigrateTask(
 
 		stopped := false
 		for i := 0; i < 20; i++ {
-			out, _ := exec.Command(machinectlBin, "show", srcCfg.Machine, "--property=State", "--no-pager").Output()
-			activeOut, _ := exec.Command("systemctl", "is-active", srcCfg.ServiceName).Output()
+			out, _ := execOutputTimeout(defaultProbeTimeout, machinectlBin, "show", srcCfg.Machine, "--property=State", "--no-pager")
+			activeOut, _ := execOutputTimeout(defaultProbeTimeout, "systemctl", "is-active", srcCfg.ServiceName)
 			if len(strings.TrimSpace(string(out))) == 0 && strings.TrimSpace(string(activeOut)) != "active" {
 				stopped = true
 				break
@@ -235,6 +276,7 @@ func (m *Manager) runMigrateTask(
 			}
 			time.Sleep(2 * time.Second)
 		}
+		m.markManualStop(srcCfg.Machine, srcCfg.ServiceName)
 		logFn("[OK] 原容器已停止")
 	} else {
 		logFn("1. 原容器处于停止状态，直接开始安全克隆")
@@ -249,7 +291,7 @@ func (m *Manager) runMigrateTask(
 	}
 
 	logFn("2. 无损复刻 rootfs 到标准目录（不修改原 rootfs）...")
-	isSrcBtrfs := exec.Command("btrfs", "subvolume", "show", srcCfg.Rootfs).Run() == nil
+	isSrcBtrfs := execRunTimeout(defaultProbeTimeout, "btrfs", "subvolume", "show", srcCfg.Rootfs) == nil
 	isDstBtrfs := IsBtrfsPath(paths.ContainerDir)
 	cloned := false
 
@@ -276,13 +318,13 @@ func (m *Manager) runMigrateTask(
 
 		if rsyncBin, err := exec.LookPath("rsync"); err == nil {
 			logFn("   使用 rsync -aHAX --numeric-ids 完整复制文件属性与权限...")
-			if err := runStreamCmd(logFn, nil, rsyncBin, "-aHAX", "--numeric-ids", srcCfg.Rootfs+"/", paths.Rootfs+"/"); err != nil {
+			if err := runStreamCmd(logFn, nil, rsyncBin, "-aHAX", "--numeric-ids", "--", srcCfg.Rootfs+"/", paths.Rootfs+"/"); err != nil {
 				taskErr = fmt.Errorf("rsync 复制 rootfs 失败: %v", err)
 				return
 			}
 		} else {
 			logFn("   使用 cp -a --reflink=auto 复制 rootfs...")
-			if err := runStreamCmd(logFn, nil, "cp", "-a", "--reflink=auto", srcCfg.Rootfs+"/.", paths.Rootfs+"/"); err != nil {
+			if err := runStreamCmd(logFn, nil, "cp", "-a", "--reflink=auto", "--", srcCfg.Rootfs+"/.", paths.Rootfs+"/"); err != nil {
 				taskErr = fmt.Errorf("cp 复制 rootfs 失败: %v", err)
 				return
 			}
@@ -354,21 +396,21 @@ func (m *Manager) runMigrateTask(
 		taskErr = fmt.Errorf("写入 container.json 失败: %v", err)
 		return
 	}
-	if err := os.WriteFile(filepath.Join(paths.ConfDir, "network-up.sh"), []byte(RenderNetworkUpScript(physicalNIC, veth)), 0700); err != nil {
+	if err := writeFileNoSymlink(filepath.Join(paths.ConfDir, "network-up.sh"), []byte(RenderNetworkUpScript(physicalNIC, veth)), 0700); err != nil {
 		taskErr = err
 		return
 	}
-	if err := os.WriteFile(filepath.Join(paths.ConfDir, "network-down.sh"), []byte(RenderNetworkDownScript(veth)), 0700); err != nil {
+	if err := writeFileNoSymlink(filepath.Join(paths.ConfDir, "network-down.sh"), []byte(RenderNetworkDownScript(veth)), 0700); err != nil {
 		taskErr = err
 		return
 	}
-	if err := os.WriteFile(filepath.Join(paths.ConfDir, "restore.sh"), []byte(RenderRestoreScript(targetMachine, physicalNIC, paths.Rootfs, paths.ConfDir, paths.ServiceName, autostart)), 0700); err != nil {
+	if err := writeFileNoSymlink(filepath.Join(paths.ConfDir, "restore.sh"), []byte(RenderRestoreScript(targetMachine, physicalNIC, paths.Rootfs, paths.ConfDir, paths.ServiceName, autostart)), 0700); err != nil {
 		taskErr = err
 		return
 	}
 
 	unitCfg := *SpecToConfig(spec, paths.ContainerDir, filepath.Join("/etc/systemd/system", paths.ServiceName))
-	if err := os.WriteFile(paths.ServicePath, []byte(RenderServiceUnit(unitCfg)), 0644); err != nil {
+	if err := writeFileNoSymlink(paths.ServicePath, []byte(RenderServiceUnit(unitCfg)), 0644); err != nil {
 		taskErr = err
 		return
 	}
@@ -383,21 +425,18 @@ func (m *Manager) runMigrateTask(
 	// 5. Cutover systemd registration: disable & remove ONLY old systemd registration, keeping all source data intact
 	logFn("4. 移除旧容器 systemd 启动项与注册单元（原数据目录全部完整保留）...")
 	oldUnit := strings.TrimSpace(srcCfg.ServiceName)
-	if oldUnit != "" && strings.HasSuffix(oldUnit, ".service") {
+	if oldUnit != "" && validateServiceNameAny(oldUnit) == nil {
 		_ = exec.Command("systemctl", "disable", oldUnit).Run()
 		_ = os.Remove(filepath.Join("/etc/systemd/system/multi-user.target.wants", oldUnit))
-		if oldUnit != paths.ServiceName {
-			_ = os.Remove(filepath.Join("/etc/systemd/system", oldUnit))
-		} else {
-			// Same service name: remove old link/unit before installing the new regular copy
-			_ = os.Remove(filepath.Join("/etc/systemd/system", oldUnit))
-		}
+		_ = os.Remove(filepath.Join("/etc/systemd/system", oldUnit))
 	}
-	if srcCfg.Machine != "" {
+	if srcCfg.Machine != "" && validateMachineName(srcCfg.Machine) == nil {
 		legacyNetSvc := fmt.Sprintf("nspawn-%s-network.service", srcCfg.Machine)
-		_ = exec.Command("systemctl", "disable", "--now", legacyNetSvc).Run()
-		_ = os.Remove(filepath.Join("/etc/systemd/system/multi-user.target.wants", legacyNetSvc))
-		_ = os.Remove(filepath.Join("/etc/systemd/system", legacyNetSvc))
+		if validateManagedServiceName(legacyNetSvc) == nil {
+			_ = exec.Command("systemctl", "disable", "--now", legacyNetSvc).Run()
+			_ = os.Remove(filepath.Join("/etc/systemd/system/multi-user.target.wants", legacyNetSvc))
+			_ = os.Remove(filepath.Join("/etc/systemd/system", legacyNetSvc))
+		}
 	}
 
 	if err := applySystemdAutostart(paths.ServicePath, paths.ServiceName, autostart); err != nil {

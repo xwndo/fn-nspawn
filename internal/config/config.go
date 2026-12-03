@@ -2,12 +2,23 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+)
+
+var (
+	ErrInvalidConfig = errors.New("invalid app config")
+	reSafeNICName    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,14}$`)
+	reSafeSuite      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+	reSafeTmpSize    = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?[KMGTPkmgtp]?$`)
 )
 
 type AppConfig struct {
@@ -42,8 +53,67 @@ func sanitizeSingleLine(s string) string {
 	return strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(s))
 }
 
+func hasControlChars(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
 func isAbsHostPath(p string) bool {
 	return filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`)
+}
+
+func isCriticalHostDir(raw string) bool {
+	p := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
+	if p == "" || p == "." || p == "/" {
+		return true
+	}
+	switch strings.TrimSuffix(p, "/") {
+	case "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
+		"/media", "/mnt", "/opt", "/proc", "/root", "/run", "/sbin",
+		"/srv", "/sys", "/tmp", "/usr", "/var":
+		return true
+	}
+	return false
+}
+
+func validateMirrorURL(label, raw string) error {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return nil
+	}
+	if strings.ContainsAny(val, " \t\r\n\x00\"'") {
+		return fmt.Errorf("%w: %s 包含非法空白或引号字符", ErrInvalidConfig, label)
+	}
+	u, err := url.Parse(val)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%w: %s 必须是有效的 http/https URL: %s", ErrInvalidConfig, label, raw)
+	}
+	return nil
+}
+
+func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("拒绝读取非常规配置文件: %s", path)
+	}
+	if st.Size() > maxBytes {
+		return nil, fmt.Errorf("配置文件过大: %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("配置文件内容超过上限: %s", path)
+	}
+	return data, nil
 }
 
 func NewStore(etcDir string) (*Store, error) {
@@ -58,13 +128,15 @@ func NewStore(etcDir string) (*Store, error) {
 		filePath: fp,
 		cfg:      DefaultAppConfig(),
 	}
-	if data, err := os.ReadFile(fp); err == nil {
+	if data, err := readRegularFileBounded(fp, 1<<20); err == nil {
 		var loaded AppConfig
 		if uErr := json.Unmarshal(data, &loaded); uErr == nil {
 			s.cfg = mergeDefaults(loaded)
 		} else {
 			bak := fp + ".corrupt"
-			_ = os.WriteFile(bak, data, 0600)
+			if lst, lErr := os.Lstat(bak); lErr != nil || lst.Mode()&os.ModeSymlink == 0 {
+				_ = os.WriteFile(bak, data, 0600)
+			}
 			log.Printf("[WARN] 解析配置文件 %s 失败 (%v)，已备份至 %s 并回退默认配置", fp, uErr, bak)
 			_ = s.Save(s.cfg)
 		}
@@ -72,8 +144,10 @@ func NewStore(etcDir string) (*Store, error) {
 		// Initialize defaults from wizard env if present
 		if base := sanitizeSingleLine(os.Getenv("wizard_base_root")); base != "" {
 			clean := filepath.Clean(base)
-			s.cfg.StandardBaseRoot = clean
-			s.cfg.BaseRoots = []string{clean}
+			if isAbsHostPath(clean) && !isCriticalHostDir(clean) {
+				s.cfg.StandardBaseRoot = clean
+				s.cfg.BaseRoots = []string{clean}
+			}
 		}
 		_ = s.Save(s.cfg)
 	}
@@ -136,12 +210,42 @@ func (s *Store) Save(next AppConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if strings.ContainsAny(next.StandardBaseRoot, "\r\n\x00") {
-		return fmt.Errorf("标准容器根目录包含非法控制字符")
+	for _, field := range []string{
+		next.StandardBaseRoot,
+		next.DefaultPhysicalNIC,
+		next.DefaultMirror,
+		next.DefaultSecurityMirror,
+		next.DefaultSuite,
+		next.DefaultTmpSize,
+	} {
+		if hasControlChars(field) {
+			return fmt.Errorf("%w: 配置项包含非法控制字符", ErrInvalidConfig)
+		}
 	}
+	for _, r := range next.BaseRoots {
+		if hasControlChars(r) {
+			return fmt.Errorf("%w: 补充扫描目录包含非法控制字符", ErrInvalidConfig)
+		}
+	}
+
 	next = mergeDefaults(next)
-	if next.StandardBaseRoot != "" && !isAbsHostPath(next.StandardBaseRoot) {
-		return fmt.Errorf("标准容器根目录必须是绝对路径: %s", next.StandardBaseRoot)
+	if !isAbsHostPath(next.StandardBaseRoot) || isCriticalHostDir(next.StandardBaseRoot) {
+		return fmt.Errorf("%w: 标准容器根目录必须是安全的非系统绝对路径: %s", ErrInvalidConfig, next.StandardBaseRoot)
+	}
+	if next.DefaultPhysicalNIC != "" && !reSafeNICName.MatchString(next.DefaultPhysicalNIC) {
+		return fmt.Errorf("%w: 非法的默认物理网卡名称: %s", ErrInvalidConfig, next.DefaultPhysicalNIC)
+	}
+	if err := validateMirrorURL("默认镜像源", next.DefaultMirror); err != nil {
+		return err
+	}
+	if err := validateMirrorURL("默认安全镜像源", next.DefaultSecurityMirror); err != nil {
+		return err
+	}
+	if next.DefaultSuite != "" && !reSafeSuite.MatchString(next.DefaultSuite) {
+		return fmt.Errorf("%w: 非法的默认系统版本代号: %s", ErrInvalidConfig, next.DefaultSuite)
+	}
+	if next.DefaultTmpSize != "" && !reSafeTmpSize.MatchString(next.DefaultTmpSize) {
+		return fmt.Errorf("%w: 非法的默认 /tmp 容量格式: %s", ErrInvalidConfig, next.DefaultTmpSize)
 	}
 
 	seen := make(map[string]bool)
@@ -155,8 +259,8 @@ func (s *Store) Save(next AppConfig) error {
 		if c == "." || c == "" || seen[c] {
 			continue
 		}
-		if !isAbsHostPath(c) {
-			return fmt.Errorf("补充扫描目录必须是绝对路径: %s", r)
+		if !isAbsHostPath(c) || isCriticalHostDir(c) {
+			return fmt.Errorf("%w: 补充扫描目录必须是安全的非系统绝对路径: %s", ErrInvalidConfig, r)
 		}
 		seen[c] = true
 		cleanRoots = append(cleanRoots, c)
@@ -167,21 +271,46 @@ func (s *Store) Save(next AppConfig) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	if lst, lErr := os.Lstat(s.filePath); lErr == nil && lst.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("拒绝覆盖符号链接配置文件: %s", s.filePath)
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(s.filePath), ".config.json.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(0644); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, s.filePath); err != nil {
 		return err
 	}
+	cleanupTmp = false
 	s.cfg = next
 	return nil
 }
 
 func (s *Store) AddBaseRoot(root string) error {
+	if hasControlChars(root) {
+		return nil
+	}
 	cfg := s.Get()
 	c := filepath.Clean(sanitizeSingleLine(root))
-	if c == "" || c == "." || !isAbsHostPath(c) {
+	if c == "" || c == "." || !isAbsHostPath(c) || isCriticalHostDir(c) {
 		return nil
 	}
 	for _, existing := range cfg.BaseRoots {

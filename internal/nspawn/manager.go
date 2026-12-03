@@ -2,8 +2,10 @@ package nspawn
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -21,7 +23,7 @@ import (
 )
 
 var (
-	AppVersion    = "1.4.6"
+	AppVersion    = "1.4.11"
 	reMachineName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 	reUserName    = regexp.MustCompile(`^[a-z_][a-z0-9_-]*[$]?$`)
 )
@@ -40,6 +42,8 @@ type Manager struct {
 	schedStatus        map[string]ScheduleRunStatus
 	schedRunning       map[string]bool
 	schedLastMinute    map[string]string
+	manualStopMu       sync.Mutex
+	manualStops        map[string]bool
 }
 
 func NewManager(cfgStore *config.Store, tasks *TaskManager) *Manager {
@@ -53,7 +57,86 @@ func NewManager(cfgStore *config.Store, tasks *TaskManager) *Manager {
 		schedStatus:        make(map[string]ScheduleRunStatus),
 		schedRunning:       make(map[string]bool),
 		schedLastMinute:    make(map[string]string),
+		manualStops:        make(map[string]bool),
 	}
+}
+
+func (m *Manager) markManualStop(machine, serviceName string) {
+	if machine != "" {
+		m.manualStopMu.Lock()
+		if m.manualStops == nil {
+			m.manualStops = make(map[string]bool)
+		}
+		m.manualStops[machine] = true
+		m.manualStopMu.Unlock()
+	}
+	if strings.HasSuffix(serviceName, ".service") {
+		_ = execRunTimeout(defaultProbeTimeout, "systemctl", "reset-failed", serviceName)
+	}
+}
+
+func (m *Manager) clearManualStop(machine string) {
+	if machine == "" {
+		return
+	}
+	m.manualStopMu.Lock()
+	delete(m.manualStops, machine)
+	m.manualStopMu.Unlock()
+}
+
+func (m *Manager) isManualStopped(machine string) bool {
+	if machine == "" {
+		return false
+	}
+	m.manualStopMu.Lock()
+	defer m.manualStopMu.Unlock()
+	return m.manualStops[machine]
+}
+
+func classifyStopStatus(activeState, subState, result string, execMainCode, execMainStatus int, execStartMonotonic uint64, manualStopped bool) (string, string) {
+	if activeState == "active" || activeState == "activating" || activeState == "reloading" {
+		return "", ""
+	}
+	if activeState == "deactivating" {
+		if manualStopped {
+			return "manual", "正在手动停止"
+		}
+		return "stopped", "正在停止"
+	}
+	if manualStopped {
+		return "manual", "手动停止"
+	}
+	isCleanTerm := (result == "signal" && execMainStatus == 15) ||
+		((result == "exit-code" || result == "success") && (execMainStatus == 0 || execMainStatus == 133 || execMainStatus == 143))
+	if activeState == "failed" || (result != "" && result != "success" && !isCleanTerm) {
+		switch result {
+		case "oom-kill":
+			return "error", "内存超限被终止 (OOM)"
+		case "timeout":
+			return "error", "启动或停止超时"
+		case "watchdog":
+			return "error", "看门狗超时异常"
+		case "core-dump":
+			return "error", fmt.Sprintf("进程崩溃转储 (信号 %d)", execMainStatus)
+		case "signal":
+			return "error", fmt.Sprintf("被信号终止 (信号 %d)", execMainStatus)
+		case "exit-code":
+			return "error", fmt.Sprintf("异常退出 (退出码 %d)", execMainStatus)
+		case "start-limit-hit":
+			return "error", "重启过于频繁触发限制"
+		case "resources", "protocol":
+			return "error", fmt.Sprintf("服务异常 (%s)", result)
+		default:
+			if subState != "" && subState != "dead" {
+				return "error", fmt.Sprintf("异常停止 (%s)", subState)
+			}
+			return "error", "异常停止"
+		}
+	}
+	if execStartMonotonic == 0 && (result == "" || result == "success") {
+		return "stopped", "未启动"
+	}
+	return "stopped", "正常停止"
 }
 
 func (m *Manager) Tasks() *TaskManager {
@@ -152,7 +235,7 @@ func enrichConfigFromUnitText(raw string, cfg *ContainerConfig) {
 	if execStartPost != "" {
 		fields := strings.Fields(execStartPost)
 		if len(fields) > 0 && filepath.IsAbs(fields[0]) {
-			if b, err := os.ReadFile(fields[0]); err == nil {
+			if b, err := readFileBounded(fields[0], 256<<10); err == nil {
 				if m := rePhysicalNIC.FindStringSubmatch(string(b)); len(m) > 1 {
 					cfg.PhysicalNIC = m[1]
 				}
@@ -165,7 +248,7 @@ func enrichConfigFromUnitText(raw string, cfg *ContainerConfig) {
 }
 
 func enrichConfigFromNspawnFile(nspawnPath string, cfg *ContainerConfig) {
-	data, err := os.ReadFile(nspawnPath)
+	data, err := readFileBounded(nspawnPath, 256<<10)
 	if err != nil {
 		return
 	}
@@ -214,14 +297,14 @@ func (m *Manager) inspectExternalMachinectlContainer(machine string, defaultNIC 
 	machinectlBin := lookBinary("machinectl", "/usr/bin/machinectl", "/bin/machinectl")
 	if out, err := execOutputTimeout(defaultProbeTimeout, machinectlBin, "show", machine, "--property=Name,RootDirectory,Unit,Service,Leader,State", "--no-pager"); err == nil {
 		props := parseKeyValues(string(out))
-		if u := strings.TrimSpace(props["Unit"]); u != "" {
+		if u := strings.TrimSpace(props["Unit"]); u != "" && validateServiceNameAny(u) == nil {
 			cfg.ServiceName = u
 		}
-		if rd := strings.TrimSpace(props["RootDirectory"]); rd != "" {
+		if rd := strings.TrimSpace(props["RootDirectory"]); rd != "" && !hasControlChars(rd) && isAbsHostOrContainerPath(rd) {
 			cfg.Rootfs = filepath.Clean(rd)
 		}
 	}
-	if cfg.ServiceName == "" {
+	if cfg.ServiceName == "" || validateServiceNameAny(cfg.ServiceName) != nil {
 		cfg.ServiceName = fmt.Sprintf("systemd-nspawn@%s.service", machine)
 	}
 	if cfg.Rootfs != "" && cfg.Rootfs != "/" {
@@ -470,7 +553,7 @@ func (m *Manager) inspectRuntime(cfg ContainerConfig) ContainerRuntime {
 
 	// systemctl show
 	out, err := execOutputTimeout(defaultProbeTimeout, "systemctl", "show", cfg.ServiceName,
-		"--property=ActiveState,SubState,LoadState,UnitFileState,MainPID,MemoryCurrent,CPUUsageNSec,ExecMainStartTimestamp,ExecMainStartTimestampUSec,ExecMainStartTimestampMonotonic")
+		"--property=ActiveState,SubState,LoadState,UnitFileState,Result,ExecMainCode,ExecMainStatus,MainPID,MemoryCurrent,CPUUsageNSec,ExecMainStartTimestamp,ExecMainStartTimestampUSec,ExecMainStartTimestampMonotonic")
 	if err == nil {
 		props := parseKeyValues(string(out))
 		if v := props["ActiveState"]; v != "" {
@@ -481,6 +564,13 @@ func (m *Manager) inspectRuntime(cfg ContainerConfig) ContainerRuntime {
 		}
 		if v := props["LoadState"]; v != "" {
 			rt.LoadState = v
+		}
+		rt.Result = props["Result"]
+		if v, err := strconv.Atoi(props["ExecMainCode"]); err == nil {
+			rt.ExecMainCode = v
+		}
+		if v, err := strconv.Atoi(props["ExecMainStatus"]); err == nil {
+			rt.ExecMainStatus = v
 		}
 		if v := props["UnitFileState"]; v != "" {
 			rt.UnitFileState = v
@@ -505,6 +595,7 @@ func (m *Manager) inspectRuntime(cfg ContainerConfig) ContainerRuntime {
 			rt.ExecStartMonotonic = v
 		}
 		if rt.ActiveState == "active" {
+			m.clearManualStop(cfg.Machine)
 			if usec, err := strconv.ParseInt(props["ExecMainStartTimestampUSec"], 10, 64); err == nil && usec > 0 {
 				up := time.Now().Unix() - usec/1_000_000
 				if up < 0 {
@@ -513,6 +604,13 @@ func (m *Manager) inspectRuntime(cfg ContainerConfig) ContainerRuntime {
 				rt.UptimeSec = up
 			}
 		}
+	}
+	rt.StopReason, rt.StopReasonDetail = classifyStopStatus(
+		rt.ActiveState, rt.SubState, rt.Result, rt.ExecMainCode, rt.ExecMainStatus, rt.ExecStartMonotonic, m.isManualStopped(cfg.Machine),
+	)
+	if rt.StopReason == "manual" && rt.ActiveState == "failed" {
+		rt.ActiveState = "inactive"
+		rt.SubState = "dead"
 	}
 	rt.MemoryLimitBytes = parseByteSize(cfg.MemoryMax)
 
@@ -946,30 +1044,83 @@ func parseKeyValues(s string) map[string]string {
 // (instead of a symlink into /vol*) so systemd loads enabled containers even before
 // NAS storage pools finish mounting during early boot.
 func ensureSystemdLink(servicePath, serviceName string) error {
-	if servicePath == "" || !fileExists(servicePath) {
+	return installSystemdUnitFile("/etc/systemd/system", servicePath, serviceName)
+}
+
+func installSystemdUnitFile(systemdDir, servicePath, serviceName string) error {
+	const maxUnitBytes int64 = 256 << 10
+	if err := validateManagedServiceName(serviceName); err != nil {
+		return err
+	}
+	if strings.TrimSpace(servicePath) == "" {
+		return fmt.Errorf("systemd service 文件路径不能为空")
+	}
+	st, err := os.Lstat(servicePath)
+	if err != nil {
 		return fmt.Errorf("systemd service 文件不存在: %s", servicePath)
 	}
-	data, err := os.ReadFile(servicePath)
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("systemd service 源路径必须是普通文件（拒绝符号链接或非常规文件）: %s", servicePath)
+	}
+	if st.Size() > maxUnitBytes {
+		return fmt.Errorf("systemd service 文件过大: %s", servicePath)
+	}
+	f, err := os.Open(servicePath)
 	if err != nil {
 		return fmt.Errorf("读取 systemd service 文件失败: %v", err)
 	}
+	data, err := io.ReadAll(io.LimitReader(f, maxUnitBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return fmt.Errorf("读取 systemd service 文件失败: %v", err)
+	}
+	if int64(len(data)) > maxUnitBytes {
+		return fmt.Errorf("systemd service 文件大小超过限制: %s", servicePath)
+	}
 	_ = os.Chmod(servicePath, 0644)
-	sysUnit := filepath.Join("/etc/systemd/system", serviceName)
-	_ = os.Remove(sysUnit)
-	tmp := sysUnit + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+
+	cleanDir := filepath.Clean(systemdDir)
+	sysUnit := filepath.Join(cleanDir, serviceName)
+	if filepath.Dir(sysUnit) != cleanDir || filepath.Base(sysUnit) != serviceName {
+		return fmt.Errorf("非法的目标 systemd 单元路径: %s", sysUnit)
+	}
+
+	tmpFile, err := os.CreateTemp(cleanDir, "."+serviceName+".tmp-*")
+	if err != nil {
 		return fmt.Errorf("同步 systemd 单元文件失败: %v", err)
 	}
-	if err := os.Rename(tmp, sysUnit); err != nil {
-		_ = os.Remove(tmp)
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("同步 systemd 单元文件失败: %v", err)
+	}
+	if err := tmpFile.Chmod(0644); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("设置 systemd 单元文件权限失败: %v", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("同步 systemd 单元文件失败: %v", err)
+	}
+	_ = os.Remove(sysUnit)
+	if err := os.Rename(tmpPath, sysUnit); err != nil {
 		return fmt.Errorf("安装 systemd 单元文件失败: %v", err)
 	}
+	cleanupTmp = false
 	return nil
 }
 
 // applySystemdAutostart configures multi-user.target autostart while keeping the
 // /etc/systemd/system/<service> regular file intact and removing stale symlinks.
 func applySystemdAutostart(servicePath, serviceName string, autostart bool) error {
+	if err := validateManagedServiceName(serviceName); err != nil {
+		return err
+	}
 	if err := ensureSystemdLink(servicePath, serviceName); err != nil {
 		return err
 	}
@@ -1010,21 +1161,24 @@ func syncStandardUnitFiles(cfg ContainerConfig) error {
 		return err
 	}
 	reconciled := *SpecToConfig(*spec, cfg.ContainerDir, filepath.Join("/etc/systemd/system", cfg.ServiceName))
+	if err := validateManagedServiceName(reconciled.ServiceName); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(reconciled.ConfDir, 0755); err != nil {
 		return err
 	}
-	_ = os.WriteFile(filepath.Join(reconciled.ConfDir, "network-up.sh"), []byte(RenderNetworkUpScript(reconciled.PhysicalNIC, reconciled.Veth)), 0700)
-	_ = os.WriteFile(filepath.Join(reconciled.ConfDir, "network-down.sh"), []byte(RenderNetworkDownScript(reconciled.Veth)), 0700)
-	_ = os.WriteFile(filepath.Join(reconciled.ConfDir, "restore.sh"), []byte(RenderRestoreScript(reconciled.Machine, reconciled.PhysicalNIC, reconciled.Rootfs, reconciled.ConfDir, reconciled.ServiceName, reconciled.Autostart)), 0700)
+	_ = writeFileNoSymlink(filepath.Join(reconciled.ConfDir, "network-up.sh"), []byte(RenderNetworkUpScript(reconciled.PhysicalNIC, reconciled.Veth)), 0700)
+	_ = writeFileNoSymlink(filepath.Join(reconciled.ConfDir, "network-down.sh"), []byte(RenderNetworkDownScript(reconciled.Veth)), 0700)
+	_ = writeFileNoSymlink(filepath.Join(reconciled.ConfDir, "restore.sh"), []byte(RenderRestoreScript(reconciled.Machine, reconciled.PhysicalNIC, reconciled.Rootfs, reconciled.ConfDir, reconciled.ServiceName, reconciled.Autostart)), 0700)
 
-	origServiceBytes, _ := os.ReadFile(reconciled.ServicePath)
-	if err := os.WriteFile(reconciled.ServicePath, []byte(RenderServiceUnit(reconciled)), 0644); err != nil {
+	origServiceBytes, _ := readFileBounded(reconciled.ServicePath, 256<<10)
+	if err := writeFileNoSymlink(reconciled.ServicePath, []byte(RenderServiceUnit(reconciled)), 0644); err != nil {
 		return err
 	}
 	if _, err := exec.LookPath("systemd-analyze"); err == nil {
 		if verifyOut, err := exec.Command("systemd-analyze", "verify", reconciled.ServicePath).CombinedOutput(); err != nil {
 			if len(origServiceBytes) > 0 {
-				_ = os.WriteFile(reconciled.ServicePath, origServiceBytes, 0644)
+				_ = writeFileNoSymlink(reconciled.ServicePath, origServiceBytes, 0644)
 			}
 			return fmt.Errorf("systemd-analyze verify 失败: %s", strings.TrimSpace(string(verifyOut)))
 		}
@@ -1033,6 +1187,11 @@ func syncStandardUnitFiles(cfg ContainerConfig) error {
 }
 
 func (m *Manager) ControlService(machine string, action string) error {
+	switch action {
+	case "start", "stop", "restart", "enable", "disable":
+	default:
+		return fmt.Errorf("不支持的操作: %s", action)
+	}
 	releaseOp, err := m.acquireContainerOp("service-"+action, machine)
 	if err != nil {
 		return err
@@ -1047,13 +1206,22 @@ func (m *Manager) controlServiceUnlocked(machine string, action string) error {
 		return err
 	}
 	cfg := info.Config
+	if err := validateServiceNameAny(cfg.ServiceName); err != nil {
+		return err
+	}
 	if cfg.Layout == LayoutExternal {
 		switch action {
 		case "start", "stop", "restart", "enable", "disable":
+			if action == "start" || action == "restart" {
+				m.clearManualStop(cfg.Machine)
+			}
 			if strings.HasSuffix(cfg.ServiceName, ".service") {
 				out, err := exec.Command("systemctl", action, cfg.ServiceName).CombinedOutput()
 				if err != nil {
 					return fmt.Errorf("systemctl %s 失败: %v (%s)", action, err, strings.TrimSpace(string(out)))
+				}
+				if action == "stop" {
+					m.markManualStop(cfg.Machine, cfg.ServiceName)
 				}
 				return nil
 			}
@@ -1063,6 +1231,7 @@ func (m *Manager) controlServiceUnlocked(machine string, action string) error {
 				if err != nil {
 					return fmt.Errorf("machinectl poweroff 失败: %v (%s)", err, strings.TrimSpace(string(out)))
 				}
+				m.markManualStop(cfg.Machine, cfg.ServiceName)
 				return nil
 			}
 			return fmt.Errorf("外部临时容器不支持通过 systemd %s，请先使用“迁移为标准容器”", action)
@@ -1072,6 +1241,9 @@ func (m *Manager) controlServiceUnlocked(machine string, action string) error {
 	}
 	switch action {
 	case "start", "stop", "restart":
+		if action == "start" || action == "restart" {
+			m.clearManualStop(cfg.Machine)
+		}
 		if (action == "start" || action == "restart") && (!cfg.LinkHealthy || info.Runtime.LoadState == "not-found") {
 			if cfg.Layout == LayoutStandard && cfg.HasConfigFile {
 				_ = syncStandardUnitFiles(cfg)
@@ -1092,6 +1264,9 @@ func (m *Manager) controlServiceUnlocked(machine string, action string) error {
 		if err != nil {
 			return fmt.Errorf("systemctl %s 失败: %v (%s)", action, err, strings.TrimSpace(string(out)))
 		}
+		if action == "stop" {
+			m.markManualStop(cfg.Machine, cfg.ServiceName)
+		}
 		return nil
 	case "enable", "disable":
 		autostart := action == "enable"
@@ -1110,7 +1285,7 @@ func (m *Manager) controlServiceUnlocked(machine string, action string) error {
 			}
 			spec := ConfigToSpec(cfg, existing)
 			_ = WriteContainerSpec(specPath, spec)
-			_ = os.WriteFile(filepath.Join(cfg.ConfDir, "restore.sh"),
+			_ = writeFileNoSymlink(filepath.Join(cfg.ConfDir, "restore.sh"),
 				[]byte(RenderRestoreScript(cfg.Machine, cfg.PhysicalNIC, cfg.Rootfs, cfg.ConfDir, cfg.ServiceName, cfg.Autostart)), 0700)
 		}
 		return nil
@@ -1171,6 +1346,15 @@ func (m *Manager) UpdateConfig(machine string, req UpdateConfigRequest) (*Contai
 		cfg.Autostart = *req.Autostart
 	}
 
+	if err := validateManagedServiceName(cfg.ServiceName); err != nil {
+		return nil, err
+	}
+	if _, err := validateSafeContainerPath("配置目录", cfg.ConfDir); err != nil {
+		return nil, err
+	}
+	if _, err := validateSafeContainerPath("systemd 单元文件", cfg.ServicePath); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.ConfDir, 0755); err != nil {
 		return nil, err
 	}
@@ -1180,32 +1364,35 @@ func (m *Manager) UpdateConfig(machine string, req UpdateConfigRequest) (*Contai
 	netDownPath := filepath.Join(cfg.ConfDir, "network-down.sh")
 	restorePath := filepath.Join(cfg.ConfDir, "restore.sh")
 
-	if err := os.WriteFile(netUpPath, []byte(RenderNetworkUpScript(cfg.PhysicalNIC, cfg.Veth)), 0700); err != nil {
+	if err := writeFileNoSymlink(netUpPath, []byte(RenderNetworkUpScript(cfg.PhysicalNIC, cfg.Veth)), 0700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(netDownPath, []byte(RenderNetworkDownScript(cfg.Veth)), 0700); err != nil {
+	if err := writeFileNoSymlink(netDownPath, []byte(RenderNetworkDownScript(cfg.Veth)), 0700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(restorePath, []byte(RenderRestoreScript(cfg.Machine, cfg.PhysicalNIC, cfg.Rootfs, cfg.ConfDir, cfg.ServiceName, cfg.Autostart)), 0700); err != nil {
+	if err := writeFileNoSymlink(restorePath, []byte(RenderRestoreScript(cfg.Machine, cfg.PhysicalNIC, cfg.Rootfs, cfg.ConfDir, cfg.ServiceName, cfg.Autostart)), 0700); err != nil {
 		return nil, err
 	}
 
 	// Backup existing service file and container.json
-	origServiceBytes, _ := os.ReadFile(cfg.ServicePath)
+	if err := rejectSymlinkPath(cfg.ServicePath); err != nil {
+		return nil, err
+	}
+	origServiceBytes, _ := readFileBounded(cfg.ServicePath, 256<<10)
 	bakPath := cfg.ServicePath + ".bak"
 	if len(origServiceBytes) > 0 {
-		_ = os.WriteFile(bakPath, origServiceBytes, 0644)
+		_ = writeFileNoSymlink(bakPath, origServiceBytes, 0644)
 	}
 
 	unitContent := RenderServiceUnit(cfg)
-	if err := os.WriteFile(cfg.ServicePath, []byte(unitContent), 0644); err != nil {
+	if err := writeFileNoSymlink(cfg.ServicePath, []byte(unitContent), 0644); err != nil {
 		return nil, err
 	}
 
 	// Verify with systemd-analyze verify before applying
 	if verifyOut, err := exec.Command("systemd-analyze", "verify", cfg.ServicePath).CombinedOutput(); err != nil {
 		if len(origServiceBytes) > 0 {
-			_ = os.WriteFile(cfg.ServicePath, origServiceBytes, 0644)
+			_ = writeFileNoSymlink(cfg.ServicePath, origServiceBytes, 0644)
 		}
 		return nil, fmt.Errorf("systemd-analyze verify 校验失败（已自动回退原配置）: %s", strings.TrimSpace(string(verifyOut)))
 	}
@@ -1279,6 +1466,17 @@ func (m *Manager) GetContainerSpecRaw(machine string) (map[string]interface{}, e
 	}, nil
 }
 
+func isSafeDeleteTargetDir(p string) (string, bool) {
+	clean, err := validateSafeContainerPath("删除目标", p)
+	if err != nil {
+		return "", false
+	}
+	if st, err := os.Lstat(clean); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return "", false
+	}
+	return clean, true
+}
+
 func (m *Manager) DeleteContainer(machine string, deleteRootfs bool, deleteImages bool) error {
 	releaseOp, err := m.acquireContainerOp("delete", machine)
 	if err != nil {
@@ -1294,63 +1492,76 @@ func (m *Manager) DeleteContainer(machine string, deleteRootfs bool, deleteImage
 	if cfg.Layout == LayoutExternal {
 		return fmt.Errorf("外部容器不支持在本管理器中删除，请先迁移或手动管理")
 	}
+	if err := validateMachineName(cfg.Machine); err != nil {
+		return err
+	}
+	if err := validateManagedServiceName(cfg.ServiceName); err != nil {
+		return err
+	}
 
 	m.removeContainerSchedule(cfg.Machine)
 
 	_ = exec.Command("systemctl", "disable", "--now", cfg.ServiceName).Run()
 	_ = os.Remove(filepath.Join("/etc/systemd/system/multi-user.target.wants", cfg.ServiceName))
-	if cfg.SystemdLink != "" {
-		_ = os.Remove(cfg.SystemdLink)
+	expectedSysUnit := filepath.Join("/etc/systemd/system", cfg.ServiceName)
+	if cfg.SystemdLink != "" && filepath.Clean(cfg.SystemdLink) == expectedSysUnit {
+		_ = os.Remove(expectedSysUnit)
+	} else {
+		_ = os.Remove(expectedSysUnit)
 	}
-	_ = os.Remove(filepath.Join("/etc/systemd/system", cfg.ServiceName))
 	_ = exec.Command("systemctl", "daemon-reload").Run()
 
-	if deleteRootfs && cfg.Rootfs != "" {
-		if err := exec.Command("btrfs", "subvolume", "delete", cfg.Rootfs).Run(); err != nil {
-			_ = os.RemoveAll(cfg.Rootfs)
+	if deleteRootfs {
+		if cleanRootfs, ok := isSafeDeleteTargetDir(cfg.Rootfs); ok {
+			if err := exec.Command("btrfs", "subvolume", "delete", cleanRootfs).Run(); err != nil {
+				_ = os.RemoveAll(cleanRootfs)
+			}
 		}
 	}
 
 	if deleteImages {
 		if cfg.Layout == LayoutStandard {
-			if cfg.SnapshotDir != "" {
-				if entries, err := os.ReadDir(cfg.SnapshotDir); err == nil {
+			if cleanSnapDir, ok := isSafeDeleteTargetDir(cfg.SnapshotDir); ok {
+				if entries, err := os.ReadDir(cleanSnapDir); err == nil {
 					for _, e := range entries {
-						sp := filepath.Join(cfg.SnapshotDir, e.Name())
+						sp := filepath.Join(cleanSnapDir, e.Name())
 						if err := exec.Command("btrfs", "subvolume", "delete", sp).Run(); err != nil {
 							_ = os.RemoveAll(sp)
 						}
 					}
 				}
 			}
-			if cfg.ImagesDir != "" {
-				_ = os.RemoveAll(cfg.ImagesDir)
+			if cleanImagesDir, ok := isSafeDeleteTargetDir(cfg.ImagesDir); ok {
+				_ = os.RemoveAll(cleanImagesDir)
 			}
 		} else {
-			if cfg.SnapshotDir != "" {
-				snaps, _ := filepath.Glob(filepath.Join(cfg.SnapshotDir, cfg.Machine+"-*"))
+			if cleanSnapDir, ok := isSafeDeleteTargetDir(cfg.SnapshotDir); ok {
+				snaps, _ := filepath.Glob(filepath.Join(cleanSnapDir, cfg.Machine+"-*"))
 				for _, sp := range snaps {
 					if err := exec.Command("btrfs", "subvolume", "delete", sp).Run(); err != nil {
 						_ = os.RemoveAll(sp)
 					}
 				}
 			}
-			if cfg.ExportsDir != "" {
-				_ = os.RemoveAll(cfg.ExportsDir)
+			if cleanExportsDir, ok := isSafeDeleteTargetDir(cfg.ExportsDir); ok {
+				_ = os.RemoveAll(cleanExportsDir)
 			}
-			if cfg.ContainerDir != "" {
-				_ = os.Remove(filepath.Join(cfg.ContainerDir, "images"))
+			if cleanContainerDir, ok := isSafeDeleteTargetDir(cfg.ContainerDir); ok {
+				_ = os.Remove(filepath.Join(cleanContainerDir, "images"))
 			}
 		}
 	}
 
-	if cfg.ConfDir != "" {
-		_ = os.RemoveAll(cfg.ConfDir)
+	if cleanConfDir, ok := isSafeDeleteTargetDir(cfg.ConfDir); ok {
+		_ = os.RemoveAll(cleanConfDir)
 	}
-	if cfg.ContainerDir != "" {
-		_ = os.Remove(cfg.ContainerDir) // Only removes if empty
-	} else if cfg.Rootfs != "" {
-		_ = os.Remove(filepath.Dir(cfg.Rootfs))
+	if cleanContainerDir, ok := isSafeDeleteTargetDir(cfg.ContainerDir); ok {
+		_ = os.Remove(cleanContainerDir) // Only removes if empty
+	} else if cleanRootfs, ok := isSafeDeleteTargetDir(cfg.Rootfs); ok {
+		parent := filepath.Dir(cleanRootfs)
+		if !isCriticalHostDir(parent) {
+			_ = os.Remove(parent)
+		}
 	}
 
 	return nil
@@ -1361,10 +1572,15 @@ func (m *Manager) GetJournalLogs(machine string, lines int) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := validateServiceNameAny(info.Config.ServiceName); err != nil {
+		return "", err
+	}
 	if lines <= 0 || lines > 2000 {
 		lines = 200
 	}
-	out, err := exec.Command("journalctl", "-u", info.Config.ServiceName, "-n", strconv.Itoa(lines), "--no-pager", "-o", "short-iso").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "journalctl", "-u", info.Config.ServiceName, "-n", strconv.Itoa(lines), "--no-pager", "-o", "short-iso").CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return "", err
 	}
@@ -1513,7 +1729,12 @@ func (m *Manager) EnsureDefaultOVSNIC() {
 	}
 }
 
+const maxBrowseEntries = 2000
+
 func (m *Manager) BrowseFS(reqPath string) (*FSBrowseResult, error) {
+	if hasControlChars(reqPath) {
+		return nil, fmt.Errorf("浏览路径包含非法控制字符")
+	}
 	target := strings.TrimSpace(reqPath)
 	appCfg := m.cfgStore.Get()
 	scanRoots := effectiveScanRoots(appCfg)
@@ -1526,6 +1747,8 @@ func (m *Manager) BrowseFS(reqPath string) (*FSBrowseResult, error) {
 		if target == "" {
 			target = "/"
 		}
+	} else if !isAbsHostOrContainerPath(target) {
+		return nil, fmt.Errorf("浏览路径必须是绝对路径: %s", reqPath)
 	}
 	target = filepath.Clean(target)
 	st, err := os.Stat(target)
@@ -1544,6 +1767,9 @@ func (m *Manager) BrowseFS(reqPath string) (*FSBrowseResult, error) {
 	var dirs []FSEntry
 	var files []FSEntry
 	for _, de := range dirEntries {
+		if len(dirs)+len(files) >= maxBrowseEntries {
+			break
+		}
 		name := de.Name()
 		fullPath := filepath.Join(target, name)
 		isDir := de.IsDir()
@@ -1666,7 +1892,7 @@ func (m *Manager) ReconcileOnStartup() {
 					if st, err := os.Stat(filepath.Join(c.Rootfs, "etc")); err == nil && st.IsDir() {
 						rootfsReady = true
 					}
-					ovsReady := exec.Command("ovs-vsctl", "port-to-br", c.PhysicalNIC).Run() == nil
+					ovsReady := execRunTimeout(defaultProbeTimeout, "ovs-vsctl", "port-to-br", c.PhysicalNIC) == nil
 					if rootfsReady && ovsReady {
 						ready = true
 						break
@@ -1677,7 +1903,7 @@ func (m *Manager) ReconcileOnStartup() {
 					log.Printf("[reconcile] %s 开机等待 rootfs(%s) 或 OVS(%s) 就绪超时", c.Machine, c.Rootfs, c.PhysicalNIC)
 					return
 				}
-				if exec.Command("systemctl", "is-active", "--quiet", c.ServiceName).Run() == nil {
+				if execRunTimeout(defaultProbeTimeout, "systemctl", "is-active", "--quiet", c.ServiceName) == nil {
 					return
 				}
 				if out, err := exec.Command("systemctl", "start", c.ServiceName).CombinedOutput(); err != nil {

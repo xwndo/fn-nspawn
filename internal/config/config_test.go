@@ -50,4 +50,20 @@ func TestStoreSaveValidatesPaths(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected valid absolute paths to succeed, got %v", err)
 	}
+
+	invalidCases := []AppConfig{
+		{StandardBaseRoot: "/"},
+		{StandardBaseRoot: "/etc"},
+		{StandardBaseRoot: "/vol1/nspawn", BaseRoots: []string{"/var"}},
+		{StandardBaseRoot: "/vol1/nspawn", DefaultPhysicalNIC: "-eth0"},
+		{StandardBaseRoot: "/vol1/nspawn", DefaultMirror: "ftp://example.com/debian"},
+		{StandardBaseRoot: "/vol1/nspawn", DefaultSecurityMirror: "https://mirror.example/debian\ninjected"},
+		{StandardBaseRoot: "/vol1/nspawn", DefaultSuite: "bookworm;id"},
+		{StandardBaseRoot: "/vol1/nspawn", DefaultTmpSize: "4G --bad"},
+	}
+	for _, tc := range invalidCases {
+		if err := store.Save(tc); err == nil {
+			t.Fatalf("expected error for invalid config %+v", tc)
+		}
+	}
 }

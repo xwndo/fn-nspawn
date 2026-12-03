@@ -3,6 +3,8 @@ package server
 import (
 	"bufio"
 	"encoding/json"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -12,28 +14,115 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"fn-nspawn/internal/nspawn"
 	"github.com/creack/pty"
 	"github.com/gorilla/websocket"
 )
 
+func normalizeHostPort(hostPort, scheme string) string {
+	h := strings.TrimSpace(strings.ToLower(hostPort))
+	if h == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(h)
+	if err != nil {
+		return strings.Trim(h, "[]")
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func isLoopbackOrLocalGatewayHost(hostPort string) bool {
+	h := strings.TrimSpace(strings.ToLower(hostPort))
+	if h == "" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(h)
+	if err != nil {
+		host = strings.Trim(h, "[]")
+	}
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func hostMatchesOrigin(candidateHost, reqScheme string, originURL *url.URL) bool {
+	c := strings.TrimSpace(strings.ToLower(candidateHost))
+	if c == "" || originURL == nil {
+		return false
+	}
+	if normalizeHostPort(c, reqScheme) == normalizeHostPort(originURL.Host, originURL.Scheme) {
+		return true
+	}
+	if _, _, err := net.SplitHostPort(c); err != nil {
+		return strings.Trim(c, "[]") == strings.ToLower(originURL.Hostname())
+	}
+	return false
+}
+
+func isSameOriginWS(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	reqScheme := "http"
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		reqScheme = "https"
+	} else if strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")) == "" {
+		reqScheme = u.Scheme
+	}
+
+	var candidates []string
+	if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
+		first := strings.TrimSpace(strings.Split(xfHost, ",")[0])
+		if first != "" {
+			candidates = append(candidates, first)
+		}
+	}
+	if xoHost := strings.TrimSpace(r.Header.Get("X-Original-Host")); xoHost != "" {
+		candidates = append(candidates, xoHost)
+	}
+	if r.Host != "" {
+		candidates = append(candidates, r.Host)
+	}
+	for _, cand := range candidates {
+		if hostMatchesOrigin(cand, reqScheme, u) {
+			return true
+		}
+	}
+
+	// Production requests arriving over the fnOS Unix-socket gateway are already authenticated by
+	// SO_PEERCRED + X-Trim-Isadmin + per-process ws_token; the gateway may rewrite Host to
+	// localhost/internal address or proxy an external FN Connect / reverse-proxy domain.
+	if transport, _ := r.Context().Value(ctxKeyConnTransport).(string); transport == "unix" {
+		if peerOK, _ := r.Context().Value(ctxKeyUnixPeerOK).(bool); peerOK || isLoopbackOrLocalGatewayHost(r.Host) {
+			return true
+		}
+	}
+	return false
+}
+
 var (
 	wsUpgrader = websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool {
-			origin := strings.TrimSpace(r.Header.Get("Origin"))
-			if origin == "" {
-				return true
-			}
-			u, err := url.Parse(origin)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				return false
-			}
-			return true
-		},
+		CheckOrigin: isSameOriginWS,
 	}
-	reSafeUser = regexp.MustCompile(`^[a-z_][a-z0-9_-]*[$]?$`)
+	reSafeUser    = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}[$]?$`)
+	reSafeMachine = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 )
+
+func isValidServiceParam(svc string) bool {
+	if svc == "" || strings.HasPrefix(svc, "-") || strings.Contains(svc, "..") || strings.ContainsAny(svc, "/\\\r\n\x00") {
+		return false
+	}
+	return strings.HasPrefix(svc, "nspawn-") && strings.HasSuffix(svc, ".service") ||
+		strings.HasPrefix(svc, "systemd-nspawn@") && strings.HasSuffix(svc, ".service")
+}
 
 type termControlMsg struct {
 	Type string `json:"type"`
@@ -43,15 +132,21 @@ type termControlMsg struct {
 
 func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	if !s.verifyWSToken(r.URL.Query().Get("token")) {
+		log.Printf("[WS] /api/ws/terminal 拒绝连接: token 无效或缺失 (host=%q origin=%q xfh=%q)",
+			r.Host, r.Header.Get("Origin"), r.Header.Get("X-Forwarded-Host"))
 		http.Error(w, "invalid or missing websocket token", http.StatusForbidden)
 		return
 	}
 	machine := strings.TrimSpace(r.URL.Query().Get("machine"))
+	if !reSafeMachine.MatchString(machine) || strings.Contains(machine, "..") {
+		http.Error(w, "invalid machine", http.StatusBadRequest)
+		return
+	}
 	user := strings.TrimSpace(r.URL.Query().Get("user"))
 	if user == "" {
 		user = "root"
 	}
-	if !reSafeUser.MatchString(user) {
+	if len(user) > 32 || !reSafeUser.MatchString(user) {
 		http.Error(w, "invalid user", http.StatusBadRequest)
 		return
 	}
@@ -64,9 +159,12 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
+		log.Printf("[WS] /api/ws/terminal 握手失败: %v (host=%q origin=%q xfh=%q xfp=%q)",
+			err, r.Host, r.Header.Get("Origin"), r.Header.Get("X-Forwarded-Host"), r.Header.Get("X-Forwarded-Proto"))
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(65536)
 
 	var cmd *exec.Cmd
 	if info.Config.InitMode == nspawn.InitModeOpenWrt {
@@ -99,7 +197,7 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		if mErr != nil {
 			machinectlBin = "/usr/bin/machinectl"
 		}
-		cmd = exec.Command(machinectlBin, "shell", user+"@"+info.Config.Machine)
+		cmd = exec.Command(machinectlBin, "shell", "--", user+"@"+info.Config.Machine)
 		cmd.Env = append(os.Environ(), "TERM=xterm-256color")
 	}
 
@@ -125,6 +223,7 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	writeWS := func(msgType int, data []byte) error {
 		wsWriteMu.Lock()
 		defer wsWriteMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		return conn.WriteMessage(msgType, data)
 	}
 
@@ -154,7 +253,8 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 		}
 		if msgType == websocket.TextMessage && len(payload) > 0 && payload[0] == '{' {
 			var ctrl termControlMsg
-			if json.Unmarshal(payload, &ctrl) == nil && ctrl.Type == "resize" && ctrl.Cols > 0 && ctrl.Rows > 0 {
+			if json.Unmarshal(payload, &ctrl) == nil && ctrl.Type == "resize" &&
+				ctrl.Cols > 0 && ctrl.Cols <= 500 && ctrl.Rows > 0 && ctrl.Rows <= 200 {
 				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: ctrl.Cols, Rows: ctrl.Rows})
 				continue
 			}
@@ -167,21 +267,34 @@ func (s *Server) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleWSLogs(w http.ResponseWriter, r *http.Request) {
 	if !s.verifyWSToken(r.URL.Query().Get("token")) {
+		log.Printf("[WS] /api/ws/logs 拒绝连接: token 无效或缺失 (host=%q origin=%q xfh=%q)",
+			r.Host, r.Header.Get("Origin"), r.Header.Get("X-Forwarded-Host"))
 		http.Error(w, "invalid or missing websocket token", http.StatusForbidden)
 		return
 	}
 	machine := strings.TrimSpace(r.URL.Query().Get("machine"))
+	if !reSafeMachine.MatchString(machine) || strings.Contains(machine, "..") {
+		http.Error(w, "invalid machine", http.StatusBadRequest)
+		return
+	}
 	info, err := s.mgr.GetContainer(machine)
 	if err != nil {
 		http.Error(w, "container not found", http.StatusNotFound)
 		return
 	}
+	if !isValidServiceParam(info.Config.ServiceName) {
+		http.Error(w, "invalid service name", http.StatusBadRequest)
+		return
+	}
 
 	conn, err := wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
+		log.Printf("[WS] /api/ws/logs 握手失败: %v (host=%q origin=%q xfh=%q xfp=%q)",
+			err, r.Host, r.Header.Get("Origin"), r.Header.Get("X-Forwarded-Host"), r.Header.Get("X-Forwarded-Proto"))
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(4096)
 
 	cmd := exec.Command("journalctl", "-u", info.Config.ServiceName, "-n", "150", "-f", "--no-pager", "-o", "short-iso")
 	stdout, err := cmd.StdoutPipe()
@@ -222,6 +335,7 @@ func (s *Server) handleWSLogs(w http.ResponseWriter, r *http.Request) {
 			return
 		default:
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		if err := conn.WriteMessage(websocket.TextMessage, []byte(sc.Text())); err != nil {
 			return
 		}

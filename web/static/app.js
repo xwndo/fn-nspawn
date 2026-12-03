@@ -32,6 +32,7 @@
     liveStats: {},
     backupInfo: null,
     backupModalKind: 'snapshot',
+    seenFailedTaskIds: new Set(),
     onlineCatalog: {
       source: '',
       arch: '',
@@ -53,21 +54,35 @@
   }
 
   async function apiFetch(path, opts = {}) {
-    const res = await fetch(apiUrl(path), {
-      headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-      ...opts,
-    });
-    const text = await res.text();
-    let data = {};
+    const { timeoutMs = 45000, headers: extraHeaders, ...fetchRest } = opts;
+    const ctrl = (timeoutMs > 0 && typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
     try {
-      data = text ? JSON.parse(text) : {};
-    } catch (_) {
-      data = { error: text };
+      const fetchOpts = {
+        ...fetchRest,
+        headers: { 'Content-Type': 'application/json', ...(extraHeaders || {}) },
+      };
+      if (ctrl) fetchOpts.signal = ctrl.signal;
+      const res = await fetch(apiUrl(path), fetchOpts);
+      const text = await res.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch (_) {
+        data = { error: text };
+      }
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return data;
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`);
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
-    }
-    return data;
   }
 
   function toast(msg, type = 'ok') {
@@ -184,14 +199,17 @@
     const valid = pct != null && !Number.isNaN(pct);
     const clamped = valid ? Math.max(0, Math.min(100, pct)) : 0;
     const cls = clamped >= 85 ? 'hi' : (clamped >= 65 ? 'mid' : '');
-    const outCls = clamped < 18 ? 'out' : '';
     const pctLabel = valid ? `${clamped > 0 && clamped < 10 ? clamped.toFixed(1) : Math.round(clamped)}%` : '-';
     return `
-      <div class="pb">
-        <i class="${cls}" style="width:${valid ? clamped : 0}%"></i>
-        <b class="${outCls}">${pctLabel}</b>
+      <div class="probe-meter">
+        <div class="probe-meter-top">
+          <div class="pb" role="progressbar" aria-valuenow="${valid ? Math.round(clamped) : 0}" aria-valuemin="0" aria-valuemax="100">
+            <i class="${cls}" style="width:${valid ? clamped : 0}%"></i>
+          </div>
+          <span class="pb-pct ${cls}">${pctLabel}</span>
+        </div>
+        ${subText ? `<span class="probe-sub">${esc(subText)}</span>` : ''}
       </div>
-      ${subText ? `<span class="probe-sub">${esc(subText)}</span>` : ''}
     `;
   }
 
@@ -217,7 +235,11 @@
     if (!btn) return;
     const tab = btn.dataset.tab;
     state.activeTab = tab;
-    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === btn));
+    document.querySelectorAll('.tab').forEach((t) => {
+      const active = t === btn;
+      t.classList.toggle('active', active);
+      t.setAttribute('aria-selected', String(active));
+    });
     document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
     if (tab === 'terminal' && state.selectedMachine) {
       syncTerminalView(state.selectedMachine);
@@ -240,8 +262,24 @@
     btn.classList.toggle('is-dark', isDark);
     btn.classList.toggle('is-light', !isDark);
     const label = isDark ? '切换浅色外观' : '切换深色外观';
-    btn.title = label;
+    btn.removeAttribute('title');
+    btn.setAttribute('data-tooltip', label);
     btn.setAttribute('aria-label', label);
+  }
+
+  function animateThemeIconSwap() {
+    const svg = $('themeIconSvg');
+    if (!svg) return;
+    svg.classList.remove('is-swapping');
+    void svg.offsetWidth;
+    svg.classList.add('is-swapping');
+  }
+
+  const themeSvgEl = $('themeIconSvg');
+  if (themeSvgEl) {
+    themeSvgEl.addEventListener('animationend', () => {
+      themeSvgEl.classList.remove('is-swapping');
+    });
   }
 
   function initSidebarResizer() {
@@ -301,6 +339,7 @@
     localStorage.setItem('fn-nspawn-theme', next);
     window.applyTheme && window.applyTheme(next);
     updateThemeButton();
+    animateThemeIconSwap();
   });
 
   async function loadInitial() {
@@ -396,6 +435,7 @@
     if (!h) return;
     renderOVSNoticeBanner();
     renderAboutModal();
+    updateTaskAlertIndicators();
     populateNICSelect($('cfgPhysicalNIC'), h.nics, undefined, $('cfgNICWarn'));
     populateNICSelect($('newPhysicalNIC'), h.nics, undefined, $('newNICWarn'));
     populateNICSelect($('impPhysicalNIC'), h.nics, undefined, $('impNICWarn'));
@@ -439,7 +479,7 @@
   function renderAboutModal() {
     const h = state.host || {};
     const me = state.me || {};
-    const ver = h.app_version || '1.4.6';
+    const ver = h.app_version || '1.4.11';
     $('aboutVersion').textContent = `v${ver}`;
     const userDisplay = me.username || 'admin';
     const depPill = (ok) => ok
@@ -450,7 +490,7 @@
       ['宿主机名称', esc(h.hostname || '-')],
       ['操作系统', esc(h.os_version || '-')],
       ['内核与架构', esc(`${h.kernel || '-'} (${h.arch || '-'})`)],
-      ['宿主机规格', `${h.cpu_cores || '-'} 核 CPU · ${h.total_memory_bytes ? formatBytes(h.total_memory_bytes) : '-'}`],
+      ['宿主机规格', `${esc(h.cpu_cores || '-')} 核 CPU · ${esc(h.total_memory_bytes ? formatBytes(h.total_memory_bytes) : '-')}`],
       ['systemd-nspawn', depPill(h.has_systemd_nspawn)],
       ['Open vSwitch (OVS)', depPill(h.has_ovs)],
       ['Btrfs', depPill(h.has_btrfs)],
@@ -459,10 +499,13 @@
     ]);
   }
 
-  $('btnAbout').addEventListener('click', () => {
-    renderAboutModal();
-    openModal('aboutModal');
-  });
+  if ($('btnAbout')) {
+    $('btnAbout').addEventListener('click', () => {
+      renderAboutModal();
+      openModal('settingsModal');
+      switchSettingsTab('about');
+    });
+  }
 
   function updateNICOVSWarning(selectEl, warnEl, fallbackNote = '') {
     if (!selectEl || !warnEl) return;
@@ -665,6 +708,38 @@
     applyContainersList(list, silent);
   }
 
+  function getContainerStatusMeta(runtime) {
+    const rt = runtime || {};
+    if (rt.active_state === 'active') {
+      return {
+        cls: 'running',
+        shortTxt: 'RUN',
+        badgeTxt: 'RUNNING',
+        subTxt: formatCompactBytes(rt.memory_current),
+        detail: '运行中',
+      };
+    }
+    const reason = rt.stop_reason || '';
+    if (reason === 'error' || (!reason && rt.active_state === 'failed')) {
+      const detail = rt.stop_reason_detail || '异常停止';
+      return {
+        cls: 'failed',
+        shortTxt: 'ERR',
+        badgeTxt: '异常停止',
+        subTxt: '异常停止',
+        detail,
+      };
+    }
+    const detail = rt.stop_reason_detail || (reason === 'manual' ? '手动停止' : '已停止');
+    return {
+      cls: 'stopped',
+      shortTxt: 'OFF',
+      badgeTxt: '已停止',
+      subTxt: reason === 'manual' ? '手动停止' : '已停止',
+      detail,
+    };
+  }
+
   function renderContainerList() {
     const el = $('containerList');
     if (state.containers.length === 0) {
@@ -682,11 +757,9 @@
     el.innerHTML = state.containers.map((c) => {
       const { config, runtime } = c;
       const isActive = config.machine === state.selectedMachine;
-      const running = runtime.active_state === 'active';
+      const st = getContainerStatusMeta(runtime);
       const ip = (runtime.ipv4_addrs && runtime.ipv4_addrs[0]) || '无 IP';
-      const mem = running ? formatCompactBytes(runtime.memory_current) : '已停止';
-      const stateCls = running ? 'running' : (runtime.active_state === 'failed' ? 'failed' : 'stopped');
-      const stateTxt = running ? 'RUN' : (runtime.active_state === 'failed' ? 'ERR' : 'OFF');
+      const mem = st.subTxt;
       const warn = config.layout === 'external'
         ? '<span class="pill">外部</span>'
         : (!config.link_healthy ? '<span class="pill pill-warn">未同步</span>' : '');
@@ -694,7 +767,7 @@
         ? '<span class="term-live-dot" title="该容器有活跃网页终端会话">TERM</span>'
         : '';
       return `
-        <div class="container-item ${isActive ? 'active' : ''}" data-machine="${esc(config.machine)}">
+        <div class="container-item ${isActive ? 'active' : ''}" data-machine="${esc(config.machine)}" tabindex="0" role="button" aria-pressed="${isActive}">
           <div class="ci-top">
             <div class="ci-title">
               <span class="distro-icon-sm">${renderDistroIcon(config.distro, runtime.os_pretty_name)}</span>
@@ -703,7 +776,7 @@
             <div class="row-gap" style="gap:4px;">
               ${termLive}
               ${warn}
-              <span class="status-badge ${stateCls}" style="font-size:10px;padding:1px 6px;">${stateTxt}</span>
+              <span class="status-badge ${st.cls}" title="${esc(st.detail)}">${st.shortTxt}</span>
             </div>
           </div>
           <div class="ci-meta">
@@ -716,6 +789,12 @@
 
     el.querySelectorAll('.container-item').forEach((item) => {
       item.addEventListener('click', () => selectContainer(item.dataset.machine));
+      item.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          selectContainer(item.dataset.machine);
+        }
+      });
     });
   }
 
@@ -750,6 +829,7 @@
 
     const { config, runtime } = item;
     const running = runtime.active_state === 'active';
+    const st = getContainerStatusMeta(runtime);
     const isStandard = config.layout === 'standard';
     const isExternal = config.layout === 'external';
     const inStdRoot = !!config.in_standard_root;
@@ -758,8 +838,9 @@
     $('detailDistroIcon').innerHTML = renderDistroIcon(config.distro, runtime.os_pretty_name);
     $('detailName').textContent = config.machine;
     const badge = $('detailStateBadge');
-    badge.textContent = running ? 'RUNNING' : (runtime.active_state === 'failed' ? 'FAILED' : 'STOPPED');
-    badge.className = `status-badge ${running ? 'running' : (runtime.active_state === 'failed' ? 'failed' : 'stopped')}`;
+    badge.textContent = st.badgeTxt;
+    badge.className = `status-badge ${st.cls}`;
+    badge.title = st.detail;
 
     $('detailOS').textContent = runtime.os_pretty_name || (config.distro ? `${config.distro}/${config.suite}` : 'Linux 系统容器');
     if (isExternal) {
@@ -825,7 +906,7 @@
       ? (memLimit > 0 ? `${formatCompactBytes(runtime.memory_current)} / ${formatCompactBytes(memLimit)}` : formatCompactBytes(runtime.memory_current))
       : `上限 ${config.memory_max || '不限'}`;
 
-    const uptimeText = running ? (formatUptime(runtime.uptime_sec) !== '-' ? formatUptime(runtime.uptime_sec) : '运行中') : '已停止';
+    const uptimeText = running ? (formatUptime(runtime.uptime_sec) !== '-' ? formatUptime(runtime.uptime_sec) : '运行中') : st.detail;
     const pidText = running ? `PID ${runtime.leader_pid || runtime.main_pid || '-'}` : `Unit: ${runtime.unit_file_state || '-'}`;
     const btrfsHtml = runtime.rootfs_is_btrfs
       ? '<span class="pill pill-ok">Btrfs 子卷</span>'
@@ -852,8 +933,8 @@
     const v4List = runtime.ipv4_addrs || [];
     const v6List = runtime.ipv6_addrs || [];
     const addrItems = [
-      ...v4List.map((ip) => `<span class="ip-copy" title="点击复制 IPv4" onclick="window.__copyText('${esc(ip)}')">${esc(ip)}</span>`),
-      ...v6List.map((ip) => `<span class="ip-copy ip6" title="点击复制 IPv6" onclick="window.__copyText('${esc(ip)}')">${esc(ip)}</span>`),
+      ...v4List.map((ip) => `<span class="ip-copy" title="点击复制 IPv4" data-copy="${esc(ip)}">${esc(ip)}</span>`),
+      ...v6List.map((ip) => `<span class="ip-copy ip6" title="点击复制 IPv6" data-copy="${esc(ip)}">${esc(ip)}</span>`),
     ];
     const addrHtml = addrItems.length
       ? `<div class="ip-stack">${addrItems.join('')}</div>`
@@ -864,7 +945,7 @@
       : `<span class="pill pill-warn">${esc(runtime.ovs_bridge || '未接入')}</span>`;
     const nicDetail = `${config.physical_nic || '-'} / ${config.veth || '-'}${runtime.default_gateway ? ` · GW ${runtime.default_gateway}` : ''}`;
     const macHtml = runtime.host0_mac
-      ? `<span class="ip-copy" title="点击复制 MAC" onclick="window.__copyText('${esc(runtime.host0_mac)}')">${esc(runtime.host0_mac)}</span>`
+      ? `<span class="ip-copy" title="点击复制 MAC" data-copy="${esc(runtime.host0_mac)}">${esc(runtime.host0_mac)}</span>`
       : '';
 
     $('overviewNetworkKV').innerHTML = [
@@ -873,6 +954,9 @@
       probeRow('i-net', '地址', addrHtml),
       probeRow('i-folder', 'OVS', `${ovsHtml}<span class="probe-sub">${esc(nicDetail)}</span>${macHtml}`),
     ].join('');
+    $('overviewNetworkKV').querySelectorAll('[data-copy]').forEach((el) => {
+      el.addEventListener('click', () => copyText(el.dataset.copy));
+    });
 
     const bindsHtml = (config.bind_mounts || []).length
       ? config.bind_mounts.map((b) => `<div>${esc(b.host_path)} → ${esc(b.container_path)}${b.read_only ? ' (ro)' : ''}</div>`).join('')
@@ -915,14 +999,28 @@
     `).join('');
   }
 
-  window.__copyText = async (txt) => {
+  async function copyText(txt) {
+    const val = String(txt ?? '');
+    if (!val) return;
     try {
-      await navigator.clipboard.writeText(txt);
-      toast(`已复制: ${txt}`);
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(val);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      toast(`已复制: ${val}`);
     } catch {
       toast('复制失败，请手动复制', 'err');
     }
-  };
+  }
 
   function renderBindList(container, binds) {
     container.innerHTML = '';
@@ -1144,9 +1242,11 @@ ${cdir}/
   async function loadSnapshots(machine) {
     try {
       const snaps = await apiFetch(`/api/containers/${encodeURIComponent(machine)}/snapshots`);
+      if (state.selectedMachine !== machine) return;
       state.snapshots = snaps || [];
       renderSnapshots();
     } catch (err) {
+      if (state.selectedMachine !== machine) return;
       $('snapTableBody').innerHTML = `<tr><td colspan="5" class="muted">加载失败: ${esc(err.message)}</td></tr>`;
     }
   }
@@ -1243,9 +1343,11 @@ ${cdir}/
   async function loadImages(machine) {
     try {
       const imgs = await apiFetch(`/api/containers/${encodeURIComponent(machine)}/images`);
+      if (state.selectedMachine !== machine) return;
       state.images = imgs || [];
       renderImages();
     } catch (err) {
+      if (state.selectedMachine !== machine) return;
       $('imageTableBody').innerHTML = `<tr><td colspan="5" class="muted">加载失败: ${esc(err.message)}</td></tr>`;
     }
   }
@@ -1295,9 +1397,9 @@ ${cdir}/
   // Scheduled Backup (Cron snapshots & exports persisted in container.json)
   function formatBackupBadge(rule) {
     if (!rule || !rule.enabled) {
-      return { text: '自动: 未开启', cls: 'pill' };
+      return { text: '自动：未开启', cls: 'pill' };
     }
-    const parts = [`自动: ${rule.cron}`];
+    const parts = [`自动：${rule.cron}`];
     if (rule.keep_count > 0) parts.push(`留${rule.keep_count}份`);
     if (rule.keep_days > 0) parts.push(`${rule.keep_days}天`);
     return { text: parts.join(' · '), cls: 'pill pill-ok' };
@@ -1643,8 +1745,8 @@ ${cdir}/
     metaEl.textContent = `镜像文件: ${item.filename} · 架构: ${item.arch} · 大小: ${sizeText}${cacheText}${owHint}`;
   }
 
-  async function ensureWSToken() {
-    if (state.me && state.me.ws_token) {
+  async function ensureWSToken(forceRefresh = false) {
+    if (!forceRefresh && state.me && state.me.ws_token) {
       return state.me.ws_token;
     }
     try {
@@ -1886,6 +1988,15 @@ ${cdir}/
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeCreateDropdown();
+      const fsModal = $('fsBrowseModal');
+      if (fsModal && !fsModal.hidden) {
+        closeModal('fsBrowseModal');
+        return;
+      }
+      const openModals = Array.from(document.querySelectorAll('.modal-backdrop:not([hidden])'));
+      if (openModals.length > 0) {
+        closeModal(openModals[openModals.length - 1].id);
+      }
     }
   });
 
@@ -2158,7 +2269,37 @@ ${cdir}/
     clearBtn.disabled = count === 0;
   }
 
+  function switchSettingsTab(tab) {
+    const target = tab === 'about' ? 'about' : 'general';
+    document.querySelectorAll('#settingsTabs .tab').forEach((btn) => {
+      const active = btn.dataset.settingsTab === target;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    const genPane = $('settings-pane-general');
+    const aboutPane = $('settings-pane-about');
+    if (genPane) {
+      genPane.classList.toggle('active', target === 'general');
+      genPane.hidden = target !== 'general';
+    }
+    if (aboutPane) {
+      aboutPane.classList.toggle('active', target === 'about');
+      aboutPane.hidden = target !== 'about';
+    }
+  }
+
+  if ($('settingsTabs')) {
+    $('settingsTabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab[data-settings-tab]');
+      if (!btn) return;
+      if (btn.dataset.settingsTab === 'about') renderAboutModal();
+      switchSettingsTab(btn.dataset.settingsTab);
+    });
+  }
+
   $('btnSettings').addEventListener('click', async () => {
+    switchSettingsTab('general');
+    renderAboutModal();
     const [cfg, cacheStats] = await Promise.all([
       apiFetch('/api/settings'),
       apiFetch('/api/images/cache').catch(() => null),
@@ -2258,7 +2399,7 @@ ${cdir}/
       cursorBlink: true,
       fontSize: 13,
       fontFamily: 'Menlo, Monaco, Consolas, "Courier New", monospace',
-      theme: { background: '#0a0b0d', foreground: '#e2e8f0' },
+      theme: { background: '#0d0e11', foreground: '#e5e7eb', cursor: '#0a84ff', selectionBackground: 'rgba(10, 132, 255, 0.32)' },
     });
     const fitAddon = new window.FitAddon.FitAddon();
     term.loadAddon(fitAddon);
@@ -2372,13 +2513,14 @@ ${cdir}/
     }
   }
 
-  async function connectTerminal(machine = state.selectedMachine) {
+  async function connectTerminal(machine = state.selectedMachine, opts = {}) {
     if (!machine) return;
     const user = $('termUser').value.trim() || 'root';
     state.termUsers[machine] = user;
 
     disconnectTerminal(machine, { silent: true });
     const session = getOrCreateTerminalSession(machine);
+    session.manualClose = false;
     session.user = user;
     session.status = 'connecting';
     session.statusText = '连接中...';
@@ -2392,14 +2534,23 @@ ${cdir}/
     }
     session.fitAddon.fit();
 
-    const token = await ensureWSToken();
+    const token = await ensureWSToken(!!opts.retried);
     if (session.status !== 'connecting') return;
+    if (!token) {
+      session.status = 'error';
+      session.statusText = '认证令牌缺失';
+      if (state.selectedMachine === machine) syncTerminalView(machine);
+      toast('未获取到 WebSocket 认证令牌，请刷新页面重试', 'err');
+      return;
+    }
     const ws = new WebSocket(wsUrl(`/api/ws/terminal?machine=${encodeURIComponent(machine)}&user=${encodeURIComponent(user)}&token=${encodeURIComponent(token)}`));
     ws.binaryType = 'arraybuffer';
     session.ws = ws;
+    let opened = false;
 
     ws.onopen = () => {
       if (session.ws !== ws) return;
+      opened = true;
       session.status = 'connected';
       session.statusText = `已连接 (${user}@${machine})`;
       try {
@@ -2421,8 +2572,14 @@ ${cdir}/
     };
     ws.onclose = () => {
       if (session.ws !== ws) return;
-      const wasError = session.status === 'error';
+      const shouldRetry = !opened && !opts.retried && !session.manualClose;
       session.ws = null;
+      if (shouldRetry) {
+        if (state.me) state.me.ws_token = '';
+        connectTerminal(machine, { retried: true });
+        return;
+      }
+      const wasError = session.status === 'error';
       session.status = wasError ? 'error' : 'disconnected';
       session.statusText = wasError ? '连接失败 · 离线' : '离线';
       try {
@@ -2450,6 +2607,7 @@ ${cdir}/
     const session = state.terminals[machine];
     if (!session || (!session.ws && session.status !== 'connecting')) return;
     const ws = session.ws;
+    session.manualClose = true;
     session.ws = null;
     session.status = 'disconnected';
     session.statusText = '离线';
@@ -2526,17 +2684,31 @@ ${cdir}/
   const MAX_LIVE_LOG_LINES = 2000;
   let liveLogLines = [];
 
-  async function connectLogs() {
+  async function connectLogs(opts = {}) {
     const machine = state.selectedMachine;
     if (!machine) return;
     disconnectLogs();
-    liveLogLines = [];
     const viewer = $('logViewer');
-    viewer.textContent = '';
-    $('logStatus').textContent = '实时追踪中...';
-    const token = await ensureWSToken();
+    if (!opts.retried) {
+      liveLogLines = [];
+      viewer.textContent = '';
+    }
+    $('logStatus').textContent = '连接中...';
+    const token = await ensureWSToken(!!opts.retried);
     if (state.selectedMachine !== machine) return;
+    if (!token) {
+      $('logStatus').textContent = '认证失败';
+      toast('未获取到 WebSocket 认证令牌，请刷新页面重试', 'err');
+      return;
+    }
     const ws = new WebSocket(wsUrl(`/api/ws/logs?machine=${encodeURIComponent(machine)}&token=${encodeURIComponent(token)}`));
+    let opened = false;
+    let hadError = false;
+    ws.onopen = () => {
+      if (state.logWS !== ws) return;
+      opened = true;
+      $('logStatus').textContent = '实时追踪中...';
+    };
     ws.onmessage = (ev) => {
       if (state.logWS !== ws) return;
       const incoming = String(ev.data ?? '').split('\n');
@@ -2547,8 +2719,24 @@ ${cdir}/
       viewer.textContent = liveLogLines.join('\n');
       viewer.scrollTop = viewer.scrollHeight;
     };
+    ws.onerror = () => {
+      if (state.logWS !== ws) return;
+      hadError = true;
+    };
     ws.onclose = () => {
-      if (state.logWS === ws) {
+      if (state.logWS !== ws) return;
+      state.logWS = null;
+      if (!opened && !opts.retried) {
+        if (state.me) state.me.ws_token = '';
+        connectLogs({ retried: true });
+        return;
+      }
+      if (!opened && hadError) {
+        $('logStatus').textContent = '连接失败';
+        if (!viewer.textContent) {
+          viewer.textContent = '实时日志 WebSocket 连接失败，请点击“实时追踪”重试或刷新页面。';
+        }
+      } else {
         $('logStatus').textContent = '已暂停';
       }
     };
@@ -2560,10 +2748,11 @@ ${cdir}/
       const ws = state.logWS;
       state.logWS = null;
       ws.close();
+      $('logStatus').textContent = '已暂停';
     }
   }
 
-  $('btnLogConnect').addEventListener('click', connectLogs);
+  $('btnLogConnect').addEventListener('click', () => connectLogs());
   $('btnLogStop').addEventListener('click', disconnectLogs);
   $('btnLogClear').addEventListener('click', () => {
     liveLogLines = [];
@@ -2571,12 +2760,41 @@ ${cdir}/
   });
 
   // Tasks
+  function updateTaskAlertIndicators() {
+    const btn = $('btnTasks');
+    const badge = $('taskBadge');
+    const dot = $('taskAlertDot');
+    if (!btn || !badge || !dot) return;
+
+    const runningCount = (state.tasks || []).filter((t) => t.status === 'running').length;
+    const unreadFailedCount = (state.tasks || []).filter(
+      (t) => t.status === 'failed' && !state.seenFailedTaskIds.has(t.id),
+    ).length;
+
+    if (runningCount > 0) {
+      badge.textContent = String(runningCount);
+      badge.hidden = false;
+      dot.hidden = true;
+      btn.setAttribute('data-tooltip', `任务中心（${runningCount} 项进行中）`);
+      btn.setAttribute('aria-label', `任务中心（${runningCount} 项进行中）`);
+    } else if (unreadFailedCount > 0) {
+      badge.hidden = true;
+      dot.hidden = false;
+      const tip = '任务中心（有未读异常告警）';
+      btn.setAttribute('data-tooltip', tip);
+      btn.setAttribute('aria-label', tip);
+    } else {
+      badge.hidden = true;
+      dot.hidden = true;
+      btn.setAttribute('data-tooltip', '任务中心');
+      btn.setAttribute('aria-label', '任务中心');
+    }
+  }
+
   async function loadTasks() {
     try {
       state.tasks = await apiFetch('/api/tasks');
-      const runningCount = state.tasks.filter((t) => t.status === 'running').length;
-      $('taskBadge').textContent = String(runningCount);
-      $('taskBadge').hidden = runningCount === 0;
+      updateTaskAlertIndicators();
       renderTasks();
     } catch (_) {}
   }
@@ -2626,13 +2844,13 @@ ${cdir}/
   }
 
   async function pollTasks() {
+    clearTimeout(state.taskTimer);
     await loadTasks();
     const cur = state.tasks.find((x) => x.id === state.selectedTaskId);
     if (cur && cur.status === 'running') {
-      clearTimeout(state.taskTimer);
       state.taskTimer = setTimeout(pollTasks, 1200);
     } else if (cur && cur.status === 'success') {
-      if (cur.target) state.selectedMachine = cur.target;
+      if (cur.target && !$('tasksModal').hidden) state.selectedMachine = cur.target;
       await loadContainers();
       if (state.selectedMachine) {
         loadSnapshots(state.selectedMachine);
@@ -2643,6 +2861,10 @@ ${cdir}/
   }
 
   $('btnTasks').addEventListener('click', () => {
+    (state.tasks || []).forEach((t) => {
+      if (t.status === 'failed') state.seenFailedTaskIds.add(t.id);
+    });
+    updateTaskAlertIndicators();
     openModal('tasksModal');
     pollTasks();
   });

@@ -1,6 +1,7 @@
 package nspawn
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,14 +16,18 @@ var (
 )
 
 func ParseServiceFile(servicePath string, systemdLinkPath string) (*ContainerConfig, error) {
-	rawBytes, err := os.ReadFile(servicePath)
+	serviceName := filepath.Base(servicePath)
+	if err := validateManagedServiceName(serviceName); err != nil {
+		return nil, err
+	}
+	rawBytes, err := readFileBounded(servicePath, 256<<10)
 	if err != nil {
 		return nil, err
 	}
 	raw := string(rawBytes)
 
 	cfg := &ContainerConfig{
-		ServiceName: filepath.Base(servicePath),
+		ServiceName: serviceName,
 		ServicePath: servicePath,
 		SystemdLink: systemdLinkPath,
 		TmpSize:     "4G",
@@ -88,13 +93,20 @@ func ParseServiceFile(servicePath string, systemdLinkPath string) (*ContainerCon
 	}
 
 	sourceServicePath := filepath.Clean(servicePath)
-	if declaredSource != "" && filepath.IsAbs(declaredSource) {
-		sourceServicePath = filepath.Clean(declaredSource)
+	if declaredSource != "" {
+		cleanDeclared := filepath.Clean(declaredSource)
+		if hasControlChars(declaredSource) || !isAbsHostOrContainerPath(cleanDeclared) ||
+			filepath.Base(cleanDeclared) != cfg.ServiceName || isCriticalHostDir(filepath.Dir(cleanDeclared)) {
+			return nil, fmt.Errorf("非法的 fn-nspawn-source 声明路径: %s", declaredSource)
+		}
+		sourceServicePath = cleanDeclared
 	} else if filepath.Base(filepath.Dir(sourceServicePath)) == "system" && execStartPost != "" {
 		postFields := strings.Fields(execStartPost)
-		if len(postFields) > 0 && filepath.IsAbs(postFields[0]) {
-			inferredConf := filepath.Dir(postFields[0])
-			sourceServicePath = filepath.Join(inferredConf, cfg.ServiceName)
+		if len(postFields) > 0 && !hasControlChars(postFields[0]) && isAbsHostOrContainerPath(postFields[0]) {
+			inferredConf := filepath.Dir(filepath.Clean(postFields[0]))
+			if !isCriticalHostDir(inferredConf) {
+				sourceServicePath = filepath.Join(inferredConf, cfg.ServiceName)
+			}
 		}
 	}
 	cfg.ServicePath = sourceServicePath
@@ -141,22 +153,24 @@ func ParseServiceFile(servicePath string, systemdLinkPath string) (*ContainerCon
 
 	if execStartPost != "" {
 		postScript := strings.Fields(execStartPost)[0]
-		if _, err := os.Stat(postScript); err == nil {
-			cfg.HasNetUp = true
-			if !cfg.HasConfigFile || cfg.Layout == LayoutLegacy {
-				if b, err := os.ReadFile(postScript); err == nil {
-					if m := rePhysicalNIC.FindStringSubmatch(string(b)); len(m) > 1 {
-						cfg.PhysicalNIC = m[1]
-					}
-					if m := reVeth.FindStringSubmatch(string(b)); len(m) > 1 {
-						cfg.Veth = m[1]
+		if !hasControlChars(postScript) && isAbsHostOrContainerPath(postScript) {
+			if _, err := os.Stat(postScript); err == nil {
+				cfg.HasNetUp = true
+				if !cfg.HasConfigFile || cfg.Layout == LayoutLegacy {
+					if b, err := readFileBounded(postScript, 256<<10); err == nil {
+						if m := rePhysicalNIC.FindStringSubmatch(string(b)); len(m) > 1 {
+							cfg.PhysicalNIC = m[1]
+						}
+						if m := reVeth.FindStringSubmatch(string(b)); len(m) > 1 {
+							cfg.Veth = m[1]
+						}
 					}
 				}
 			}
 		}
 	} else {
 		netUp := filepath.Join(cfg.ConfDir, "network-up.sh")
-		if b, err := os.ReadFile(netUp); err == nil {
+		if b, err := readFileBounded(netUp, 256<<10); err == nil {
 			cfg.HasNetUp = true
 			if !cfg.HasConfigFile || cfg.Layout == LayoutLegacy {
 				if m := rePhysicalNIC.FindStringSubmatch(string(b)); len(m) > 1 {

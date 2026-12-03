@@ -3,8 +3,16 @@ if [ -n "${TRIM_APPDEST:-}" ] && [ -x "${TRIM_APPDEST}/../cmd/main" ]; then
     "${TRIM_APPDEST}/../cmd/main" stop >/dev/null 2>&1 || true
 elif [ -n "${TRIM_PKGVAR:-}" ] && [ -f "${TRIM_PKGVAR}/fn-nspawn.pid" ]; then
     old_pid="$(cat "${TRIM_PKGVAR}/fn-nspawn.pid" 2>/dev/null || true)"
-    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
-        kill -TERM "$old_pid" 2>/dev/null || true
+    if [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; then
+        if [ ! -r "/proc/$old_pid/cmdline" ] || grep -qa "fn-nspawn" "/proc/$old_pid/cmdline" 2>/dev/null; then
+            kill -TERM "$old_pid" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$old_pid" 2>/dev/null || break
+                sleep 0.5
+            done
+            kill -0 "$old_pid" 2>/dev/null && kill -KILL "$old_pid" 2>/dev/null || true
+        fi
     fi
+    rm -f "${TRIM_PKGVAR}/fn-nspawn.pid" "${TRIM_APPDEST:-}/app.sock" 2>/dev/null || true
 fi
 exit 0

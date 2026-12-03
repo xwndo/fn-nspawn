@@ -59,6 +59,11 @@ type ContainerRuntime struct {
 	UnitFileState      string   `json:"unit_file_state"`
 	MainPID            int      `json:"main_pid"`
 	LeaderPID          int      `json:"leader_pid"`
+	Result             string   `json:"result,omitempty"`
+	ExecMainCode       int      `json:"exec_main_code,omitempty"`
+	ExecMainStatus     int      `json:"exec_main_status,omitempty"`
+	StopReason         string   `json:"stop_reason,omitempty"`
+	StopReasonDetail   string   `json:"stop_reason_detail,omitempty"`
 	MemoryCurrent      uint64   `json:"memory_current"`
 	MemoryLimitBytes   uint64   `json:"memory_limit_bytes"`
 	CPUUsageNSec       uint64   `json:"cpu_usage_nsec"`

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -46,7 +47,7 @@ func WithTransportForTest(ctx context.Context, transport string, unixPeerOK bool
 func generateWSToken() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
-		return "fn-nspawn-fallback-ws-token"
+		panic(fmt.Sprintf("generate ws token: %v", err))
 	}
 	return hex.EncodeToString(b)
 }

@@ -13,7 +13,29 @@ import (
 	"time"
 )
 
+func isAllowedCreateArch(arch string) bool {
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "", "amd64", "arm64", "armhf", "i386":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedArchiveFilename(p string) bool {
+	low := strings.ToLower(strings.TrimSpace(p))
+	for _, ext := range []string{".tar.zst", ".zst", ".tar.xz", ".xz", ".tar.gz", ".tgz", ".tar"} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) StartCreateTask(req CreateContainerRequest) (*TaskRecord, error) {
+	if hasControlChars(req.Description) || hasControlChars(req.SourceArchive) || hasControlChars(req.OnlineImageURL) {
+		return nil, fmt.Errorf("创建参数包含非法控制字符")
+	}
 	req.Machine = strings.TrimSpace(req.Machine)
 	req.Description = strings.TrimSpace(req.Description)
 	req.ContainerUser = strings.TrimSpace(req.ContainerUser)
@@ -42,8 +64,8 @@ func (m *Manager) StartCreateTask(req CreateContainerRequest) (*TaskRecord, erro
 		return nil, fmt.Errorf("不支持的创建来源类型: %s", req.SourceType)
 	}
 
-	if !reMachineName.MatchString(req.Machine) {
-		return nil, fmt.Errorf("容器名格式不正确: %s", req.Machine)
+	if err := validateMachineName(req.Machine); err != nil {
+		return nil, err
 	}
 	veth := "ve-" + req.Machine
 	if len(veth) > 15 {
@@ -58,6 +80,9 @@ func (m *Manager) StartCreateTask(req CreateContainerRequest) (*TaskRecord, erro
 	if err := validatePassword(req.Password); err != nil {
 		return nil, err
 	}
+	if !isAllowedCreateArch(req.Arch) {
+		return nil, fmt.Errorf("不支持的目标系统架构: %s", req.Arch)
+	}
 	if req.SourceType == "debootstrap" && req.Password == "" {
 		return nil, fmt.Errorf("在线构建容器时，容器用户密码不能为空")
 	}
@@ -67,6 +92,9 @@ func (m *Manager) StartCreateTask(req CreateContainerRequest) (*TaskRecord, erro
 		}
 		if !IsAllowedOnlineImageURL(req.OnlineImageURL) {
 			return nil, fmt.Errorf("请从内置镜像库选择有效的系统镜像（仅支持可信 HTTPS 镜像源）")
+		}
+		if req.OnlineImageSHA256 != "" && !reOnlineSHA256Hex.MatchString(req.OnlineImageSHA256) {
+			return nil, fmt.Errorf("非法的在线镜像 SHA256 校验格式")
 		}
 		if req.OnlineImageFilename == "" {
 			req.OnlineImageFilename = filepath.Base(req.OnlineImageURL)
@@ -79,12 +107,15 @@ func (m *Manager) StartCreateTask(req CreateContainerRequest) (*TaskRecord, erro
 		}
 	}
 	if req.SourceType == "archive" {
-		if req.SourceArchive == "" || !filepath.IsAbs(req.SourceArchive) {
-			return nil, fmt.Errorf("请指定本地 rootfs 镜像文件的绝对路径")
+		if req.SourceArchive == "" || !filepath.IsAbs(req.SourceArchive) || strings.HasPrefix(req.SourceArchive, "-") {
+			return nil, fmt.Errorf("请指定本地 rootfs 镜像文件的合法绝对路径")
+		}
+		if !isAllowedArchiveFilename(req.SourceArchive) {
+			return nil, fmt.Errorf("不支持的本地归档文件格式: %s", req.SourceArchive)
 		}
 		st, err := os.Stat(req.SourceArchive)
-		if err != nil || st.IsDir() {
-			return nil, fmt.Errorf("镜像文件不存在或不是文件: %s", req.SourceArchive)
+		if err != nil || !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("镜像文件不存在或不是普通文件: %s", req.SourceArchive)
 		}
 	}
 	// Always store newly created containers in the configured StandardBaseRoot for layout consistency.
@@ -152,6 +183,9 @@ func (m *Manager) StartCreateTask(req CreateContainerRequest) (*TaskRecord, erro
 		}
 	}
 	if req.SourceType == "debootstrap" {
+		if req.Distro != "debian" && req.Distro != "ubuntu" {
+			return nil, fmt.Errorf("debootstrap 仅支持 debian 或 ubuntu，收到: %s", req.Distro)
+		}
 		if err := validateSuite(req.Suite); err != nil {
 			return nil, err
 		}
@@ -334,23 +368,30 @@ func configureOpenWrtRootfs(logFn func(string), rootfs string, req CreateContain
 }
 
 func extractRootfsArchive(logFn func(string), archivePath, rootfs string) error {
-	lower := strings.ToLower(archivePath)
+	cleanArchive := filepath.Clean(strings.TrimSpace(archivePath))
+	cleanRootfs := filepath.Clean(strings.TrimSpace(rootfs))
+	if hasControlChars(cleanArchive) || hasControlChars(cleanRootfs) ||
+		!isAbsHostOrContainerPath(cleanArchive) || !isAbsHostOrContainerPath(cleanRootfs) ||
+		strings.HasPrefix(cleanArchive, "-") || strings.HasPrefix(cleanRootfs, "-") {
+		return fmt.Errorf("非法的归档或 rootfs 解压路径")
+	}
+	lower := strings.ToLower(cleanArchive)
 	var tarArgs []string
 	switch {
 	case strings.HasSuffix(lower, ".tar.zst") || strings.HasSuffix(lower, ".zst"):
 		if _, err := exec.LookPath("zstd"); err != nil {
 			return fmt.Errorf("解压 .tar.zst 需要宿主机安装 zstd")
 		}
-		tarArgs = []string{"-I", "zstd", "--numeric-owner", "-xpf", archivePath, "-C", rootfs}
+		tarArgs = []string{"-I", "zstd", "--numeric-owner", "-xpf", cleanArchive, "-C", cleanRootfs}
 	case strings.HasSuffix(lower, ".tar.xz") || strings.HasSuffix(lower, ".xz"):
 		if _, err := exec.LookPath("xz"); err != nil {
 			return fmt.Errorf("解压 .tar.xz 需要宿主机安装 xz-utils")
 		}
-		tarArgs = []string{"--numeric-owner", "-xJf", archivePath, "-C", rootfs}
+		tarArgs = []string{"--numeric-owner", "-xJf", cleanArchive, "-C", cleanRootfs}
 	case strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz"):
-		tarArgs = []string{"--numeric-owner", "-xzf", archivePath, "-C", rootfs}
+		tarArgs = []string{"--numeric-owner", "-xzf", cleanArchive, "-C", cleanRootfs}
 	default:
-		tarArgs = []string{"--numeric-owner", "-xpaf", archivePath, "-C", rootfs}
+		tarArgs = []string{"--numeric-owner", "-xpaf", cleanArchive, "-C", cleanRootfs}
 	}
 	if err := runStreamCmd(logFn, nil, "tar", tarArgs...); err != nil {
 		return fmt.Errorf("解压镜像归档失败: %v", err)
@@ -539,9 +580,9 @@ func (m *Manager) runCreateTask(taskID string, req CreateContainerRequest, paths
 	cleanupMounts := func() {
 		for i := len(mountedPaths) - 1; i >= 0; i-- {
 			p := mountedPaths[i]
-			if exec.Command("mountpoint", "-q", p).Run() == nil {
-				if exec.Command("umount", p).Run() != nil {
-					_ = exec.Command("umount", "-l", p).Run()
+			if exec.Command("mountpoint", "-q", "--", p).Run() == nil {
+				if exec.Command("umount", "--", p).Run() != nil {
+					_ = exec.Command("umount", "-l", "--", p).Run()
 				}
 			}
 		}
@@ -810,6 +851,7 @@ func (m *Manager) runCreateTask(taskID string, req CreateContainerRequest, paths
 
 		policyRc := filepath.Join(paths.Rootfs, "usr/sbin/policy-rc.d")
 		_ = os.WriteFile(policyRc, []byte("#!/bin/sh\nexit 101\n"), 0755)
+		defer func() { _ = os.Remove(policyRc) }()
 
 		// 5. Install packages inside container
 		logFn("5. 安装容器内基础包 (systemd, networkd, resolved, openssh-server...)")

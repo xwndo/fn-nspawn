@@ -164,6 +164,9 @@ func PreviewCronRuns(expr string, count int) ([]string, error) {
 	if count <= 0 {
 		count = 3
 	}
+	if count > 50 {
+		count = 50
+	}
 	times := cs.NextRuns(time.Now(), count)
 	out := make([]string, 0, len(times))
 	for _, t := range times {
@@ -444,8 +447,8 @@ func (m *Manager) SaveContainerBackup(machine string, raw SpecBackup) (*Containe
 	if cfg.Layout == LayoutExternal {
 		return nil, fmt.Errorf("外部运行容器不支持配置定时备份，请先迁移为标准容器")
 	}
-	if cfg.ConfDir == "" {
-		return nil, fmt.Errorf("当前容器缺少配置目录 (config/)")
+	if _, err := validateSafeContainerPath("配置目录", cfg.ConfDir); err != nil {
+		return nil, fmt.Errorf("当前容器配置目录无效: %w", err)
 	}
 
 	clean, err := normalizeSpecBackup(raw)

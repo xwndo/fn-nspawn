@@ -752,6 +752,9 @@ func TestRenderServiceUnitOpenWrtVsSystemd(t *testing.T) {
 	if strings.Contains(owUnit, "--boot") || !strings.Contains(owUnit, "/sbin/init\n") {
 		t.Fatalf("expected OpenWrt unit to run /sbin/init without --boot:\n%s", owUnit)
 	}
+	if !strings.Contains(owUnit, "TimeoutStopSec=15\n") || !strings.Contains(owUnit, "SuccessExitStatus=133 143 SIGTERM\n") {
+		t.Fatalf("expected OpenWrt unit to set TimeoutStopSec=15 and SuccessExitStatus=133 143 SIGTERM:\n%s", owUnit)
+	}
 
 	sysCfg := ContainerConfig{
 		Machine:     "debbox",
@@ -1214,5 +1217,416 @@ func TestInputValidatorsAndContainerOpMutex(t *testing.T) {
 		t.Fatalf("acquire after release should succeed: %v", err)
 	} else {
 		rel2()
+	}
+}
+
+func TestValidateContainerSpecAndImportSafety(t *testing.T) {
+	validSpec := ContainerSpec{
+		Machine: "safebox",
+		Layout:  DefaultSpecLayout(),
+		System: SpecSystem{
+			ServiceName:   "nspawn-safebox.service",
+			Hostname:      "safebox",
+			ContainerUser: "debian",
+			InitMode:      InitModeSystemd,
+		},
+		Network: SpecNetwork{
+			PhysicalNIC: "enp2s0",
+			Veth:        "ve-safebox",
+		},
+		Resources: SpecResources{
+			TmpSize:   "2G",
+			MemoryMax: "4G",
+			CPUQuota:  "200%",
+			TasksMax:  "4096",
+		},
+		Image: SpecImage{
+			Suite:  "bookworm",
+			Mirror: "https://deb.debian.org/debian",
+		},
+		BindMounts: []BindMount{{HostPath: "/vol1/data", ContainerPath: "/mnt/data", ReadOnly: true}},
+	}
+	if err := ValidateContainerSpec(&validSpec); err != nil {
+		t.Fatalf("expected valid spec to pass, got: %v", err)
+	}
+
+	mutatedCases := []struct {
+		name   string
+		mutate func(*ContainerSpec)
+	}{
+		{"traversal service_name", func(s *ContainerSpec) { s.System.ServiceName = "../cron.d/pwn" }},
+		{"non-nspawn service_name", func(s *ContainerSpec) { s.System.ServiceName = "sshd.service" }},
+		{"absolute layout config_dir", func(s *ContainerSpec) { s.Layout.ConfigDir = "/etc/systemd/system" }},
+		{"traversal layout rootfs_dir", func(s *ContainerSpec) { s.Layout.RootfsDir = "../../rootfs" }},
+		{"bad machine", func(s *ContainerSpec) { s.Machine = "../evil" }},
+		{"shell char physical_nic", func(s *ContainerSpec) { s.Network.PhysicalNIC = "eth0;id" }},
+		{"bad veth", func(s *ContainerSpec) { s.Network.Veth = "ve$(id)" }},
+		{"bad cpu_quota", func(s *ContainerSpec) { s.Resources.CPUQuota = "200" }},
+		{"bad bind mount relative", func(s *ContainerSpec) {
+			s.BindMounts = []BindMount{{HostPath: "relative/dir", ContainerPath: "/mnt/data"}}
+		}},
+	}
+	for _, tc := range mutatedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := validSpec
+			cp.BindMounts = append([]BindMount(nil), validSpec.BindMounts...)
+			tc.mutate(&cp)
+			if err := ValidateContainerSpec(&cp); err == nil {
+				t.Fatalf("expected ValidateContainerSpec to reject %s", tc.name)
+			}
+		})
+	}
+
+	tmp := t.TempDir()
+	store, err := config.NewStore(filepath.Join(tmp, "etc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(store, NewTaskManager())
+
+	badContainerDir := filepath.Join(tmp, "vol1", "badbox")
+	badConfDir := filepath.Join(badContainerDir, "config")
+	if err := os.MkdirAll(badConfDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	maliciousJSON := `{
+  "schema_version": 1,
+  "machine": "badbox",
+  "layout": {
+    "rootfs_dir": "rootfs",
+    "config_dir": "../../etc"
+  },
+  "system": {
+    "service_name": "../../cron.d/pwn"
+  }
+}`
+	badSpecPath := filepath.Join(badConfDir, ContainerSpecFileName)
+	if err := os.WriteFile(badSpecPath, []byte(maliciousJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.PreviewImportFromConfig(badSpecPath); err == nil {
+		t.Fatalf("expected PreviewImportFromConfig to reject malicious container.json")
+	}
+
+	if got := resolveSpecPath(badContainerDir, "/etc", "config"); got != filepath.Join(badContainerDir, "config") {
+		t.Fatalf("resolveSpecPath absolute fallback mismatch: %s", got)
+	}
+	if got := resolveSpecPath(badContainerDir, "../../etc", "rootfs"); got != filepath.Join(badContainerDir, "rootfs") {
+		t.Fatalf("resolveSpecPath traversal fallback mismatch: %s", got)
+	}
+}
+
+func TestInstallSystemdUnitFileSafety(t *testing.T) {
+	tmp := t.TempDir()
+	srcDir := filepath.Join(tmp, "src")
+	dstDir := filepath.Join(tmp, "systemd")
+	if err := os.MkdirAll(srcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	unitSrc := filepath.Join(srcDir, "nspawn-demo.service")
+	content := "[Unit]\nDescription=demo\n"
+	if err := os.WriteFile(unitSrc, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := installSystemdUnitFile(dstDir, unitSrc, "../evil.service"); err == nil {
+		t.Fatalf("expected path traversal serviceName to be rejected")
+	}
+	if err := installSystemdUnitFile(dstDir, unitSrc, "sshd.service"); err == nil {
+		t.Fatalf("expected non-nspawn serviceName to be rejected")
+	}
+	if err := installSystemdUnitFile(dstDir, unitSrc, "nspawn-demo.service"); err != nil {
+		t.Fatalf("expected valid unit install to succeed, got: %v", err)
+	}
+	installed, err := os.ReadFile(filepath.Join(dstDir, "nspawn-demo.service"))
+	if err != nil || string(installed) != content {
+		t.Fatalf("installed unit mismatch: err=%v got=%q", err, string(installed))
+	}
+
+	t.Run("reject symlink source", func(t *testing.T) {
+		symSrc := filepath.Join(srcDir, "nspawn-sym.service")
+		if err := os.Symlink(unitSrc, symSrc); err != nil {
+			t.Skipf("symlink creation unavailable on this platform/user: %v", err)
+		}
+		if err := installSystemdUnitFile(dstDir, symSrc, "nspawn-sym.service"); err == nil {
+			t.Fatalf("expected symlink servicePath to be rejected")
+		}
+	})
+}
+
+func TestBashSingleQuoteInRenderedScripts(t *testing.T) {
+	payload := `eth0$(id)` + "`id`" + `$HOME'x`
+	up := RenderNetworkUpScript(payload, "ve-demo")
+	if !strings.Contains(up, `PHYSICAL_NIC='eth0$(id)`+"`id`"+`$HOME'\''x'`) {
+		t.Fatalf("expected single-quoted escaped PHYSICAL_NIC in network-up.sh:\n%s", up)
+	}
+	if strings.Contains(up, `PHYSICAL_NIC="`) {
+		t.Fatalf("unexpected double-quoted PHYSICAL_NIC in network-up.sh:\n%s", up)
+	}
+
+	down := RenderNetworkDownScript("ve-'test$(id)")
+	if !strings.Contains(down, `VETH='ve-'\''test$(id)'`) {
+		t.Fatalf("expected single-quoted escaped VETH in network-down.sh:\n%s", down)
+	}
+
+	restore := RenderRestoreScript("box", "eth0", `/vol1/$(id)/rootfs`, `/vol1/o'ne/config`, "nspawn-box.service", false)
+	if !strings.Contains(restore, `ROOTFS='/vol1/$(id)/rootfs'`) || !strings.Contains(restore, `CONFIG='/vol1/o'\''ne/config'`) {
+		t.Fatalf("expected single-quoted escaped paths in restore.sh:\n%s", restore)
+	}
+}
+
+func TestCreatorAndOnlineImageSecurityGuards(t *testing.T) {
+	// URL traversal / userinfo / query / percent-encoded dot checks
+	badOnlineURLs := []string{
+		"https://mirrors.tuna.tsinghua.edu.cn/lxc-images/../../etc/passwd",
+		"https://mirrors.tuna.tsinghua.edu.cn/lxc-images/%2e%2e/secret",
+		"https://mirrors.tuna.tsinghua.edu.cn/lxc-images/a.tar.xz?token=1",
+		"https://mirrors.tuna.tsinghua.edu.cn/lxc-images/a.tar.xz#frag",
+		"https://user:pass@mirrors.tuna.tsinghua.edu.cn/lxc-images/a.tar.xz",
+		"https://mirrors.tuna.tsinghua.edu.cn/lxc-images/a.tar.xz\r\n",
+	}
+	for _, u := range badOnlineURLs {
+		if IsAllowedOnlineImageURL(u) {
+			t.Fatalf("expected IsAllowedOnlineImageURL to reject %q", u)
+		}
+	}
+
+	if err := extractRootfsArchive(func(string) {}, "-oProxyCommand=id", "/vol1/nspawn/box/rootfs"); err == nil {
+		t.Fatalf("expected dash-prefixed archive path to be rejected")
+	}
+	if err := extractRootfsArchive(func(string) {}, "relative/rootfs.tar.xz", "/vol1/nspawn/box/rootfs"); err == nil {
+		t.Fatalf("expected relative archive path to be rejected")
+	}
+
+	if !isAllowedCreateArch("amd64") || !isAllowedCreateArch("arm64") || isAllowedCreateArch("amd64 --foreign") {
+		t.Fatalf("unexpected isAllowedCreateArch results")
+	}
+	if !isAllowedArchiveFilename("/vol1/img/debian.tar.zst") || isAllowedArchiveFilename("/vol1/img/debian.iso") {
+		t.Fatalf("unexpected isAllowedArchiveFilename results")
+	}
+
+	tmp := t.TempDir()
+	store, err := config.NewStore(filepath.Join(tmp, "etc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(store, NewTaskManager())
+	if _, err := mgr.DownloadOnlineImage(func(string) {}, "https://mirrors.tuna.tsinghua.edu.cn/lxc-images/images/debian/rootfs.tar.xz", "tuna", "rootfs.tar.xz", "not-valid-sha256", tmp); err == nil {
+		t.Fatalf("expected invalid expectedSHA256 to be rejected upfront")
+	}
+	if _, err := mgr.StartCreateTask(CreateContainerRequest{
+		Machine:       "okbox",
+		SourceType:    "debootstrap",
+		Distro:        "evil",
+		Arch:          "amd64",
+		Password:      "secret",
+		PhysicalNIC:   "enp2s0",
+	}); err == nil {
+		t.Fatalf("expected unsupported debootstrap distro to be rejected")
+	}
+}
+
+func TestSnapshotMigrateAndManagerSecurityGuards(t *testing.T) {
+	if err := validatePhysicalNIC("-eth0"); err == nil {
+		t.Fatalf("expected dash-prefixed NIC to be rejected")
+	}
+	if err := validateVethName("-ve0"); err == nil {
+		t.Fatalf("expected dash-prefixed veth to be rejected")
+	}
+	if err := validatePhysicalNIC("enp2s0"); err != nil {
+		t.Fatalf("unexpected error for valid NIC: %v", err)
+	}
+
+	if err := validateServiceNameAny("nspawn-box.service"); err != nil {
+		t.Fatalf("expected managed service name to be accepted: %v", err)
+	}
+	if err := validateServiceNameAny("systemd-nspawn@box.service"); err != nil {
+		t.Fatalf("expected external nspawn service name to be accepted: %v", err)
+	}
+	for _, badSvc := range []string{"../evil.service", "ssh.service", "-nspawn-a.service", "nspawn-a.service\n"} {
+		if err := validateServiceNameAny(badSvc); err == nil {
+			t.Fatalf("expected invalid service name %q to be rejected", badSvc)
+		}
+	}
+
+	for _, crit := range []string{"/", "/etc", "/usr", "/var", ""} {
+		if !isCriticalHostDir(crit) {
+			t.Fatalf("expected %q to be marked critical host dir", crit)
+		}
+	}
+	if isCriticalHostDir("/vol1/containers/box") {
+		t.Fatalf("did not expect /vol1/containers/box to be critical host dir")
+	}
+
+	for _, badName := range []string{"", ".", "..", ".hidden", "-snap", "a/b", "other-snap", "box-snap\x00"} {
+		if err := validateSafeSingleEntryName("快照", "box", badName, true); err == nil {
+			t.Fatalf("expected %q to be rejected for machine box", badName)
+		}
+	}
+	if err := validateSafeSingleEntryName("快照", "box", "box-auto-20260101-000000", true); err != nil {
+		t.Fatalf("expected valid snapshot name to pass: %v", err)
+	}
+
+	tmp := t.TempDir()
+	store, err := config.NewStore(filepath.Join(tmp, "etc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(store, NewTaskManager())
+
+	if _, err := mgr.BrowseFS("relative/path"); err == nil {
+		t.Fatalf("expected BrowseFS to reject relative path")
+	}
+	if _, err := mgr.BrowseFS(tmp + "\x00"); err == nil {
+		t.Fatalf("expected BrowseFS to reject control chars")
+	}
+	res, err := mgr.BrowseFS(tmp)
+	if err != nil || res.Path != filepath.Clean(tmp) {
+		t.Fatalf("expected BrowseFS to work on valid dir, got res=%+v err=%v", res, err)
+	}
+
+	if _, err := resolveInRootfsNoSymlink(tmp, "../../etc/shadow"); err == nil {
+		t.Fatalf("expected rootfs path traversal to be rejected")
+	}
+	if err := mgr.ControlService("box", "bogus"); err == nil {
+		t.Fatalf("expected invalid action to be rejected early")
+	}
+
+	runs, err := PreviewCronRuns("* * * * *", 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 50 {
+		t.Fatalf("expected PreviewCronRuns to cap output at 50, got %d", len(runs))
+	}
+
+	// ParseServiceFile safety: reject non-managed service name and critical fn-nspawn-source hijack
+	badUnit := filepath.Join(tmp, "evil.service")
+	if err := os.WriteFile(badUnit, []byte("[Service]\nExecStart=systemd-nspawn -M demo -D /vol1/demo/rootfs\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseServiceFile(badUnit, ""); err == nil {
+		t.Fatalf("expected non-nspawn service filename to be rejected")
+	}
+	hijackUnit := filepath.Join(tmp, "nspawn-demo.service")
+	if err := os.WriteFile(hijackUnit, []byte("# fn-nspawn-source=/etc/nspawn-demo.service\n[Service]\nExecStart=systemd-nspawn -M demo -D /vol1/demo/rootfs\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseServiceFile(hijackUnit, ""); err == nil {
+		t.Fatalf("expected critical-dir fn-nspawn-source to be rejected")
+	}
+
+	// resolveImportTarget rejects relative paths, control chars, and critical dirs
+	if _, _, _, err := resolveImportTarget("relative/container.json"); err == nil {
+		t.Fatalf("expected relative import target to be rejected")
+	}
+	if _, _, _, err := resolveImportTarget("/etc"); err == nil {
+		t.Fatalf("expected critical host dir import target to be rejected")
+	}
+	if _, _, _, err := resolveImportTarget(tmp + "\x00"); err == nil {
+		t.Fatalf("expected control-char import target to be rejected")
+	}
+}
+
+func TestClassifyStopStatus(t *testing.T) {
+	cases := []struct {
+		name               string
+		activeState        string
+		subState           string
+		result             string
+		execMainCode       int
+		execMainStatus     int
+		execStartMonotonic uint64
+		manualStopped      bool
+		wantReason         string
+		wantDetail         string
+	}{
+		{
+			name:        "active running",
+			activeState: "active",
+			subState:    "running",
+			wantReason:  "",
+			wantDetail:  "",
+		},
+		{
+			name:           "manual stop even if systemd reported failed",
+			activeState:    "failed",
+			subState:       "failed",
+			result:         "signal",
+			execMainStatus: 15,
+			manualStopped:  true,
+			wantReason:     "manual",
+			wantDetail:     "手动停止",
+		},
+		{
+			name:               "clean SIGTERM inactive",
+			activeState:        "inactive",
+			subState:           "dead",
+			result:             "signal",
+			execMainStatus:     15,
+			execStartMonotonic: 12345,
+			wantReason:         "stopped",
+			wantDetail:         "正常停止",
+		},
+		{
+			name:               "clean inactive after run",
+			activeState:        "inactive",
+			subState:           "dead",
+			result:             "success",
+			execStartMonotonic: 12345,
+			wantReason:         "stopped",
+			wantDetail:         "正常停止",
+		},
+		{
+			name:        "never started inactive",
+			activeState: "inactive",
+			subState:    "dead",
+			wantReason:  "stopped",
+			wantDetail:  "未启动",
+		},
+		{
+			name:               "crash exit code 1",
+			activeState:        "failed",
+			subState:           "failed",
+			result:             "exit-code",
+			execMainStatus:     1,
+			execStartMonotonic: 12345,
+			wantReason:         "error",
+			wantDetail:         "异常退出 (退出码 1)",
+		},
+		{
+			name:               "oom kill",
+			activeState:        "failed",
+			subState:           "failed",
+			result:             "oom-kill",
+			execStartMonotonic: 12345,
+			wantReason:         "error",
+			wantDetail:         "内存超限被终止 (OOM)",
+		},
+		{
+			name:               "timeout",
+			activeState:        "failed",
+			subState:           "failed",
+			result:             "timeout",
+			execStartMonotonic: 12345,
+			wantReason:         "error",
+			wantDetail:         "启动或停止超时",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, detail := classifyStopStatus(
+				tc.activeState, tc.subState, tc.result,
+				tc.execMainCode, tc.execMainStatus, tc.execStartMonotonic, tc.manualStopped,
+			)
+			if reason != tc.wantReason || detail != tc.wantDetail {
+				t.Fatalf("got (%q, %q), want (%q, %q)", reason, detail, tc.wantReason, tc.wantDetail)
+			}
+		})
 	}
 }

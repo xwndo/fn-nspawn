@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -216,9 +217,21 @@ func NormalizeSpec(spec *ContainerSpec) {
 }
 
 func ReadContainerSpec(specPath string) (*ContainerSpec, error) {
-	data, err := os.ReadFile(specPath)
+	const maxSpecBytes int64 = 2 << 20
+	f, err := os.Open(specPath)
 	if err != nil {
 		return nil, err
+	}
+	defer f.Close()
+	if info, statErr := f.Stat(); statErr == nil && info.Size() > maxSpecBytes {
+		return nil, fmt.Errorf("容器配置文件过大 (%s)", specPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSpecBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxSpecBytes {
+		return nil, fmt.Errorf("容器配置文件超过 2 MiB 限制 (%s)", specPath)
 	}
 	var spec ContainerSpec
 	if err := json.Unmarshal(data, &spec); err != nil {
@@ -228,11 +241,17 @@ func ReadContainerSpec(specPath string) (*ContainerSpec, error) {
 		return nil, fmt.Errorf("容器配置文件缺少 machine 字段: %s", specPath)
 	}
 	NormalizeSpec(&spec)
+	if err := ValidateContainerSpec(&spec); err != nil {
+		return nil, fmt.Errorf("容器配置校验失败 (%s): %w", specPath, err)
+	}
 	return &spec, nil
 }
 
 func WriteContainerSpec(specPath string, spec ContainerSpec) error {
 	NormalizeSpec(&spec)
+	if err := ValidateContainerSpec(&spec); err != nil {
+		return err
+	}
 	spec.UpdatedAt = time.Now().Format(time.RFC3339)
 	if err := os.MkdirAll(filepath.Dir(specPath), 0755); err != nil {
 		return err
@@ -251,11 +270,8 @@ func WriteContainerSpec(specPath string, spec ContainerSpec) error {
 
 func resolveSpecPath(containerDir, relOrAbs, fallbackRel string) string {
 	val := strings.TrimSpace(relOrAbs)
-	if val == "" {
+	if val == "" || validateRelativeSpecSubdir("layout", val) != nil {
 		val = fallbackRel
-	}
-	if filepath.IsAbs(val) {
-		return filepath.Clean(val)
 	}
 	return filepath.Clean(filepath.Join(containerDir, filepath.FromSlash(val)))
 }
