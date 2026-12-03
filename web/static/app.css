@@ -585,13 +585,34 @@ body.resizing-sidebar {
 }
 
 .container-item {
+  position: relative;
   padding: 10px 11px;
   border-radius: 10px;
   border: 1px solid transparent;
   background: transparent;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
 }
+
+.container-item.is-dragging {
+  opacity: 0.42;
+  cursor: grabbing;
+}
+
+.container-item.drag-over-before::before,
+.container-item.drag-over-after::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+}
+.container-item.drag-over-before::before { top: -2px; }
+.container-item.drag-over-after::after { bottom: -2px; }
 
 .container-item:hover {
   background: var(--hover);
@@ -2245,6 +2266,15 @@ input:focus, select:focus, textarea:focus {
   }
   .container-list::-webkit-scrollbar { display: none; }
   .container-item { flex: 0 0 auto; min-width: 184px; max-width: 236px; padding: 9px 11px; border: 1px solid var(--border); background: var(--panel); }
+  .container-item.drag-over-before::before,
+  .container-item.drag-over-after::after {
+    top: 8px;
+    bottom: 8px;
+    width: 2px;
+    height: auto;
+  }
+  .container-item.drag-over-before::before { left: -5px; right: auto; }
+  .container-item.drag-over-after::after { right: -5px; left: auto; }
   .sidebar-empty { flex: 1; width: 100%; padding: 14px 12px; margin: 0; flex-direction: row; justify-content: center; gap: 10px; text-align: left; }
   .empty-state-wrap { padding: 18px 14px calc(24px + env(safe-area-inset-bottom)); }
 

@@ -9,6 +9,7 @@
     settings: null,
     initialized: false,
     containers: [],
+    isDraggingContainer: false,
     selectedMachine: null,
     snapshots: [],
     images: [],
@@ -390,6 +391,7 @@
     if (state.pollTimer) return;
     state.pollTimer = setInterval(() => {
       if (document.hidden) return;
+      if (state.isDraggingContainer) return;
       if (state.activeTab !== 'overview') return;
       if (document.querySelector('.modal-backdrop:not([hidden])')) return;
       loadContainers(true).catch(() => {});
@@ -479,7 +481,7 @@
   function renderAboutModal() {
     const h = state.host || {};
     const me = state.me || {};
-    const ver = h.app_version || '1.4.11';
+    const ver = h.app_version || '1.4.12';
     $('aboutVersion').textContent = `v${ver}`;
     const userDisplay = me.username || 'admin';
     const depPill = (ok) => ok
@@ -674,13 +676,87 @@
     desc.innerHTML = defaultDesc;
   }
 
+  const CONTAINER_ORDER_KEY = 'fn-nspawn-container-order';
+
+  function loadContainerOrder() {
+    try {
+      const raw = localStorage.getItem(CONTAINER_ORDER_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveContainerOrder(order) {
+    try {
+      localStorage.setItem(CONTAINER_ORDER_KEY, JSON.stringify(order));
+    } catch (_) {}
+  }
+
+  function sortContainersBySavedOrder(list) {
+    const items = Array.isArray(list) ? list.slice() : [];
+    const order = loadContainerOrder();
+    if (!order.length) return items;
+    const rank = new Map();
+    order.forEach((name, idx) => {
+      if (!rank.has(name)) rank.set(name, idx);
+    });
+    return items
+      .map((item, origIdx) => ({
+        item,
+        origIdx,
+        rank: rank.has(item.config?.machine) ? rank.get(item.config.machine) : Number.MAX_SAFE_INTEGER,
+      }))
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.origIdx - b.origIdx))
+      .map((entry) => entry.item);
+  }
+
+  function reorderContainer(draggedMachine, targetMachine, placeAfter = false) {
+    if (!draggedMachine || !targetMachine || draggedMachine === targetMachine) return false;
+    const list = state.containers.slice();
+    const fromIdx = list.findIndex((c) => c.config.machine === draggedMachine);
+    const toIdx = list.findIndex((c) => c.config.machine === targetMachine);
+    if (fromIdx === -1 || toIdx === -1) return false;
+
+    const [moved] = list.splice(fromIdx, 1);
+    let insertIdx = list.findIndex((c) => c.config.machine === targetMachine);
+    if (placeAfter) insertIdx += 1;
+    list.splice(insertIdx, 0, moved);
+
+    state.containers = list;
+    saveContainerOrder(list.map((c) => c.config.machine));
+    renderContainerList();
+    return true;
+  }
+
+  function moveContainerByOffset(machine, delta) {
+    const list = state.containers.slice();
+    const idx = list.findIndex((c) => c.config.machine === machine);
+    if (idx === -1) return false;
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= list.length) return false;
+
+    const [moved] = list.splice(idx, 1);
+    list.splice(nextIdx, 0, moved);
+    state.containers = list;
+    saveContainerOrder(list.map((c) => c.config.machine));
+    renderContainerList();
+    const movedEl = Array.from(document.querySelectorAll('#containerList .container-item'))
+      .find((el) => el.dataset.machine === machine);
+    movedEl && movedEl.focus();
+    return true;
+  }
+
   function applyContainersList(list, silent = false) {
     state.initialized = true;
     if ($('bootLoading')) $('bootLoading').hidden = true;
-    state.containers = list || [];
+    state.containers = sortContainersBySavedOrder(list || []);
     updateLiveMetrics(state.containers);
     $('containerCount').textContent = String(state.containers.length);
-    renderContainerList();
+    if (!state.isDraggingContainer) {
+      renderContainerList();
+    }
 
     if (state.selectedMachine && !state.containers.some((c) => c.config.machine === state.selectedMachine)) {
       state.selectedMachine = null;
@@ -767,7 +843,7 @@
         ? '<span class="term-live-dot" title="该容器有活跃网页终端会话">TERM</span>'
         : '';
       return `
-        <div class="container-item ${isActive ? 'active' : ''}" data-machine="${esc(config.machine)}" tabindex="0" role="button" aria-pressed="${isActive}">
+        <div class="container-item ${isActive ? 'active' : ''}" data-machine="${esc(config.machine)}" draggable="true" tabindex="0" role="button" aria-pressed="${isActive}">
           <div class="ci-top">
             <div class="ci-title">
               <span class="distro-icon-sm">${renderDistroIcon(config.distro, runtime.os_pretty_name)}</span>
@@ -787,14 +863,74 @@
       `;
     }).join('');
 
-    el.querySelectorAll('.container-item').forEach((item) => {
+    let dragMachine = null;
+    let dragPlacement = 'before';
+    const items = Array.from(el.querySelectorAll('.container-item'));
+    const clearDragIndicators = () => {
+      items.forEach((node) => node.classList.remove('drag-over-before', 'drag-over-after'));
+    };
+    const clearDragState = () => {
+      dragMachine = null;
+      state.isDraggingContainer = false;
+      items.forEach((node) => node.classList.remove('is-dragging', 'drag-over-before', 'drag-over-after'));
+    };
+
+    items.forEach((item) => {
       item.addEventListener('click', () => selectContainer(item.dataset.machine));
       item.addEventListener('keydown', (e) => {
+        if (e.altKey && e.key === 'ArrowUp') {
+          e.preventDefault();
+          moveContainerByOffset(item.dataset.machine, -1);
+          return;
+        }
+        if (e.altKey && e.key === 'ArrowDown') {
+          e.preventDefault();
+          moveContainerByOffset(item.dataset.machine, 1);
+          return;
+        }
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           selectContainer(item.dataset.machine);
         }
       });
+      item.addEventListener('dragstart', (e) => {
+        dragMachine = item.dataset.machine;
+        state.isDraggingContainer = true;
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', dragMachine);
+        }
+        requestAnimationFrame(() => item.classList.add('is-dragging'));
+      });
+      item.addEventListener('dragover', (e) => {
+        if (!dragMachine || item.dataset.machine === dragMachine) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        const rect = item.getBoundingClientRect();
+        const horizontal = window.innerWidth <= 900;
+        const after = horizontal
+          ? (e.clientX > rect.left + rect.width / 2)
+          : (e.clientY > rect.top + rect.height / 2);
+        dragPlacement = after ? 'after' : 'before';
+        clearDragIndicators();
+        item.classList.add(after ? 'drag-over-after' : 'drag-over-before');
+      });
+      item.addEventListener('dragleave', (e) => {
+        if (!item.contains(e.relatedTarget)) {
+          item.classList.remove('drag-over-before', 'drag-over-after');
+        }
+      });
+      item.addEventListener('drop', (e) => {
+        e.preventDefault();
+        const targetMachine = item.dataset.machine;
+        const src = dragMachine || (e.dataTransfer && e.dataTransfer.getData('text/plain'));
+        const placeAfter = dragPlacement === 'after';
+        clearDragState();
+        if (src && targetMachine && src !== targetMachine) {
+          reorderContainer(src, targetMachine, placeAfter);
+        }
+      });
+      item.addEventListener('dragend', clearDragState);
     });
   }
 
